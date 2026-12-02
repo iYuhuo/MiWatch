@@ -1,0 +1,33 @@
+#!/bin/sh
+# 小米路由事件接收（只走局域网，带密钥；逻辑全部在 worker 里，这里只转发）
+# 被 uhttpd 的第二个实例（/usr/lib/mdm-www, cgi_prefix /cgi-bin）调用
+
+Q="${QUERY_STRING:-}"
+
+q() {
+	echo "$Q" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1
+}
+
+KEY=$(uci -q get mi-device-monitor.main.event_key 2>/dev/null)
+EN=$(uci -q get mi-device-monitor.main.event_enable 2>/dev/null)
+
+if [ -z "$KEY" ] || [ "$EN" = "0" ]; then
+	printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n事件接收未启用\n'
+	exit 0
+fi
+
+if [ "$(q k)" != "$KEY" ]; then
+	printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n密钥不对\n'
+	exit 0
+fi
+
+M=$(q m)
+A=$(q a)
+
+printf 'Status: 204 No Content\r\n\r\n'
+
+if [ -n "$M" ] && [ -n "$A" ] && [ -x /usr/bin/mi-device-monitor ]; then
+	/usr/bin/mi-device-monitor event "$M" "$A" "$(q ip)" "$(q nm)" "$(q i)" "$(q e)" >/dev/null 2>&1 &
+fi
+
+exit 0

@@ -1,0 +1,26 @@
+#!/bin/sh
+# 软路由侧的探活参数下发：小米路由每拍拉一次，改了 probe_sec / probe_enable 不用重推脚本。
+# GET /cgi-bin/cfg?k=<密钥>  →  iv=<秒>\npe=<1|0>\n
+Q="${QUERY_STRING:-}"
+
+q() {
+	echo "$Q" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1
+}
+
+KEY=$(uci -q get mi-device-monitor.main.event_key 2>/dev/null)
+
+if [ -z "$KEY" ] || [ "$(q k)" != "$KEY" ]; then
+	printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\nbad key\n'
+	exit 0
+fi
+
+IV=$(uci -q get mi-device-monitor.main.probe_sec 2>/dev/null)
+case "$IV" in ''|*[!0-9]*) IV=20 ;; esac
+[ "$IV" -ge 5 ] 2>/dev/null || IV=20
+[ "$IV" -le 300 ] 2>/dev/null || IV=300
+
+PE=$(uci -q get mi-device-monitor.main.probe_enable 2>/dev/null)
+case "$PE" in 0) PE=0 ;; *) PE=1 ;; esac
+
+printf 'Content-Type: text/plain\r\nCache-Control: no-store\r\n\r\niv=%s\npe=%s\n' "$IV" "$PE"
+exit 0

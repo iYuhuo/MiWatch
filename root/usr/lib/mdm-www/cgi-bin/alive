@@ -1,0 +1,26 @@
+#!/bin/sh
+# 小米路由侧探活上报（可选件，只走局域网，带同一把密钥）
+# 用途：软路由 ping 不到内网客户端时，由小米路由替我们 ping，把「还能通」的 MAC
+# 名单交给 worker。worker 只把它当成一次 ping 成功，不会因为本文件不部署而受影响。
+
+Q="${QUERY_STRING:-}"
+
+q() {
+	echo "$Q" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1
+}
+
+KEY=$(uci -q get mi-device-monitor.main.event_key 2>/dev/null)
+
+if [ -z "$KEY" ] || [ "$(q k)" != "$KEY" ]; then
+	printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n密钥不对\n'
+	exit 0
+fi
+
+printf 'Status: 204 No Content\r\n\r\n'
+
+# m = 逗号分隔的 MAC 名单，n = 台数，r = mac~rssi 实时信号（1.10 起，小米侧 hostapd 采集）
+if [ -x /usr/bin/mi-device-monitor ]; then
+	/usr/bin/mi-device-monitor alive "$(q m)" "$(q n)" "$(q r)" "$(q c)" "$(q ld)" "$(q mu)" "$(q mt)" "$(q tp)" >/dev/null 2>&1 &
+fi
+
+exit 0

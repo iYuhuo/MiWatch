@@ -1,0 +1,821 @@
+{% include('header') %}
+
+<div id="mdm" class="cbi-map">
+	<div class="mdm-hero">
+		<div class="mdm-hero-txt">
+			<h2 class="mdm-title">小米路由设备监控</h2>
+			<div class="mdm-top-sub">
+				<span class="mdm-dot" id="mdm-dot"></span>
+				<span id="mdm-state" class="mdm-top-state">正在读取…</span>
+				<span class="mdm-ver" id="mdm-ver">v—</span>
+			</div>
+		</div>
+	</div>
+
+	<div class="mdm-tabs" id="mdm-tabs">
+		<button class="mdm-tab active" data-tab="dev">在线设备</button>
+		<button class="mdm-tab" data-tab="cfg">设置</button>
+		<button class="mdm-tab" data-tab="sys">路由状态</button>
+		<button class="mdm-tab" data-tab="log">日志</button>
+		<button class="mdm-tab" data-tab="ui">外观</button>
+	</div>
+
+	<!-- 在线设备 -->
+	<div class="mdm-pane" id="pane-dev">
+		<div class="mdm-toolbar">
+			<input class="mdm-search" id="mdm-q" placeholder="搜索设备 / MAC / IP">
+			<span class="mdm-spacer"></span>
+			<span class="mdm-hint" id="mdm-rows-info"></span>
+			<button class="mdm-btn mdm-ghost" id="mdm-check" title="不等下一个周期，马上向小米后台取一次数">立即检测</button>
+		</div>
+		<div class="mdm-table-wrap">
+			<table class="mdm-table">
+				<thead>
+					<tr>
+						<th style="width:56px">状态</th>
+						<th>设备</th>
+						<th style="width:150px">MAC</th>
+						<th style="width:112px">IP</th>
+						<th style="width:74px">信号</th>
+						<th style="width:120px">在线时长</th>
+						<th style="width:170px">备注</th>
+					</tr>
+				</thead>
+				<tbody id="mdm-rows">
+					<tr><td colspan="7" class="mdm-empty">正在读取…</td></tr>
+				</tbody>
+			</table>
+		</div>
+		<div class="mdm-actions">
+			<button class="mdm-btn" id="mdm-save-alias">保存备注</button>
+			<button class="mdm-btn mdm-ghost" id="mdm-fill">用小米名称填充空备注</button>
+			<span class="mdm-spacer"></span>
+			<span class="mdm-hint">新设备连上会自动出现在表里，填备注后推送就用这个名字</span>
+		</div>
+	</div>
+
+	<!-- 设置 -->
+	<div class="mdm-pane mdm-hide" id="pane-cfg">
+		<div class="mdm-card">
+			<div class="mdm-card-title">小米路由器</div>
+			<div class="mdm-grid">
+				<label class="mdm-field"><span>网关 IP</span><input id="gw_ip" placeholder="192.168.31.1"></label>
+				<label class="mdm-field"><span>后台密码</span><input id="mi_password" type="password" placeholder="小米路由管理密码"></label>
+				<label class="mdm-field"><span>用户名</span><input id="mi_user" placeholder="admin"></label>
+				<label class="mdm-field"><span>对账周期（分钟）</span><input id="interval" placeholder="5"></label>
+			</div>
+			<div class="mdm-switches">
+				<label class="mdm-sw"><input type="checkbox" id="enabled"><span>启用监控</span></label>
+				<label class="mdm-sw"><input type="checkbox" id="notify_online"><span>上线提醒</span></label>
+				<label class="mdm-sw"><input type="checkbox" id="notify_offline"><span>下线提醒</span></label>
+				<label class="mdm-sw"><input type="checkbox" id="digest_enable"><span>每日汇总</span></label>
+				<label class="mdm-inline"><span>时间</span>
+					<select id="digest_hour" style="width:70px"></select><span>:</span>
+					<select id="digest_minute" style="width:70px"></select>
+				</label>
+				<label class="mdm-sw"><input type="checkbox" id="digest_devices"><span>汇总设备清单</span></label>
+				<label class="mdm-sw"><input type="checkbox" id="digest_router"><span>汇总路由状态</span></label>
+			</div>
+			<p class="mdm-hint">只填后台密码即可，网关留空默认 192.168.31.1，用户名一般为 admin。设了事件接收后，这个周期只做兜底对账（补有线设备、漏掉的事件、IP 回填）。</p>
+		</div>
+
+		<div class="mdm-card">
+			<div class="mdm-card-title">快速探活 · 信号</div>
+			<p class="mdm-hint" id="mdm-rssi-sum">读取中…</p>
+			<div class="mdm-table-wrap">
+				<table class="mdm-table">
+					<thead>
+						<tr>
+							<th>设备</th>
+							<th>IP</th>
+							<th>MAC</th>
+							<th style="width:130px">信号</th>
+						</tr>
+					</thead>
+					<tbody id="mdm-rssi-rows">
+						<tr><td colspan="4" class="mdm-empty">正在读取…</td></tr>
+					</tbody>
+				</table>
+			</div>
+			<div class="mdm-actions">
+				<button class="mdm-btn mdm-ghost" id="mdm-rssi-refresh">刷新</button>
+				<span class="mdm-hint">探活周期/阈值/宽限、事件通道、小米侧脚本都在桌面工具 deploy_gui.py 的「参数」页里改，这里只显示当前状态。</span>
+			</div>
+		</div>
+
+		<div class="mdm-card">
+			<div class="mdm-card-title">快速探活与事件通道</div>
+			<div class="mdm-grid">
+				<label class="mdm-field"><span>探活周期（秒）</span><input id="probe_sec" placeholder="20"></label>
+				<label class="mdm-field"><span>判死阈值（连续几拍）</span><input id="probe_fail" placeholder="3"></label>
+				<label class="mdm-field"><span>静默宽限（秒）</span><input id="silent_grace" placeholder="30"></label>
+				<label class="mdm-field"><span>事件端口</span><input id="event_port" placeholder="5199"></label>
+				<label class="mdm-field"><span>事件密钥</span><input id="event_key" placeholder="留空保持不变"></label>
+				<label class="mdm-field"><span>事件宽限（秒）</span><input id="event_grace" placeholder="60"></label>
+			</div>
+			<div class="mdm-switches">
+				<label class="mdm-sw"><input type="checkbox" id="probe_enable"><span>启用快速探活</span></label>
+				<label class="mdm-sw"><input type="checkbox" id="event_enable"><span>接收小米路由事件</span></label>
+			</div>
+			<p class="mdm-hint">探活周期/开关会通过 <code>/cgi-bin/cfg</code> 下发给小米侧脚本，改完下一拍自动生效，不用重推脚本。事件密钥留空表示不改。</p>
+		</div>
+
+		<div class="mdm-card">
+			<div class="mdm-card-title">钉钉推送</div>
+			<div class="mdm-grid">
+				<label class="mdm-field mdm-wide"><span>机器人 access_token</span><input id="dd_token" placeholder="只粘 access_token，不用整条地址"></label>
+				<label class="mdm-field"><span>关键词</span><input id="dd_keyword" placeholder="hwrt"></label>
+				<label class="mdm-field"><span>加签 secret（可选）</span><input id="dd_secret" placeholder="留空则用关键词模式"></label>
+			</div>
+			<div class="mdm-switches">
+				<label class="mdm-sw"><input type="checkbox" id="notify_dingtalk"><span>启用钉钉</span></label>
+				<button class="mdm-btn mdm-ghost" id="mdm-test">发送测试推送</button>
+			</div>
+			<p class="mdm-hint">安全设置选「自定义关键词」时关键词填 hwrt；选「加签」时填 secret、关键词留空。</p>
+		</div>
+		<div class="mdm-card">
+			<div class="mdm-card-title">运行日志</div>
+			<p class="mdm-hint">关掉「记录日志」后台就完全不写文件，插件照常检测和推送；清理规则由后台在每轮检测后执行。</p>
+			<div class="mdm-switches">
+				<label class="mdm-sw"><input type="checkbox" id="log_enable"><span>记录运行日志</span></label>
+				<label class="mdm-inline"><span>体积上限（KB）</span><input id="log_max_kb" placeholder="200"></label>
+				<label class="mdm-inline"><span>保留天数</span><input id="log_keep_days" placeholder="7"></label>
+			</div>
+			<p class="mdm-hint">超过体积上限只保留最后 200 行；日志超过保留天数会在下次检测时归档为 monitor.log.old 再清空，填 0 表示不按天数清理。</p>
+		</div>
+	</div>
+
+	<!-- 路由状态 -->
+	<div class="mdm-pane mdm-hide" id="pane-sys">
+		<div class="mdm-toolbar">
+			<span class="mdm-hint">数据直接从小米路由后台接口取（登录态与设备列表同一套）。</span>
+			<span class="mdm-spacer"></span>
+			<button class="mdm-btn mdm-ghost" id="mdm-sys-refresh">重新读取</button>
+		</div>
+		<div class="mdm-cards" id="mdm-sys-cards">
+			<div class="mdm-kv"><span class="mdm-kv-name">状态</span><span class="mdm-kv-val">读取中…</span></div>
+		</div>
+	</div>
+
+	<!-- 日志 -->
+	<div class="mdm-pane mdm-hide" id="pane-log">
+		<div class="mdm-toolbar">
+			<span class="mdm-hint">运行记录（写到 /tmp/mi-device-monitor/monitor.log）</span>
+			<span class="mdm-spacer"></span>
+			<label class="mdm-inline"><input type="checkbox" id="mdm-log-auto"><span>自动刷新（10 秒）</span></label>
+			<label class="mdm-inline"><span>等级</span>
+				<select id="mdm-log-level" style="margin-left:4px">
+					<option value="PE" selected>推送 + 错误</option>
+					<option value="ALL">全部</option>
+					<option value="P">仅推送</option>
+					<option value="E">仅错误</option>
+					<option value="O">其他（检测/事件）</option>
+					<option value="D">仅调试（心跳）</option>
+				</select>
+			</label>
+			<button class="mdm-btn mdm-ghost" id="mdm-log-refresh">刷新</button>
+			<button class="mdm-btn mdm-ghost" id="mdm-clearlog">清空</button>
+		</div>
+		<pre class="mdm-log" id="mdm-log">读取中…</pre>
+	</div>
+
+	<!-- 外观 -->
+	<div class="mdm-pane mdm-hide" id="pane-ui">
+		<div class="mdm-card">
+			<div class="mdm-card-title">主题色</div>
+			<p class="mdm-hint">选一个颜色，页面按钮、标签、输入框聚焦色都跟着变；保存后所有设备都记这个颜色。</p>
+			<div class="mdm-colorbar">
+				<input type="color" id="ui_color" value="#2a7de1">
+				<div class="mdm-swatches" id="mdm-swatches"></div>
+				<button class="mdm-btn mdm-ghost" id="mdm-color-reset">恢复默认</button>
+			</div>
+			<div class="mdm-preview">
+				<button class="mdm-btn mdm-primary">主按钮</button>
+				<span class="mdm-tag on">在线</span>
+				<span class="mdm-tag off">离线</span>
+				<input class="mdm-search" placeholder="输入框示例">
+			</div>
+			<p class="mdm-hint">这里的颜色只影响这个页面本身。</p>
+		</div>
+
+		<div class="mdm-card">
+			<div class="mdm-card-title">推送配色与排版</div>
+			<p class="mdm-hint">钉钉 markdown 认 &lt;font color&gt; 标签，下面四个颜色决定推送里标题、设备名、下线提示的颜色（跟 PushBot 一样的写法）。</p>
+			<div class="mdm-grid">
+				<label class="mdm-field"><span>标题 / 抬头</span><input type="color" id="font_title" value="#6A65FF"></label>
+				<label class="mdm-field"><span>设备在线</span><input type="color" id="font_ok" value="#92D050"></label>
+				<label class="mdm-field"><span>设备下线</span><input type="color" id="font_fail" value="#FF6666"></label>
+				<label class="mdm-field"><span>说明 / 时间</span><input type="color" id="font_info" value="#76CCFF"></label>
+			</div>
+			<div class="mdm-switches">
+				<label class="mdm-sw"><input type="checkbox" id="table_format"><span>表格排版（设备 / IP / 时长用表格列）</span></label>
+				<button class="mdm-btn mdm-ghost" id="mdm-font-reset">恢复默认配色</button>
+			</div>
+			<p class="mdm-hint">关掉表格排版就退回逐行引用块，手机上更省地方。</p>
+		</div>
+	</div>
+
+	<div class="mdm-footer">
+		<button class="mdm-btn mdm-primary" id="mdm-save">保存并应用</button>
+		<span class="mdm-msg" id="mdm-msg"></span>
+	</div>
+</div>
+
+<style>
+#mdm {
+	--mdm-accent: #2a7de1;
+	padding: 34px 0 24px;
+	color: inherit;
+	font-size: 14px;
+	position: relative;
+	z-index: 1;
+}
+/* 头部：一张白卡片，标题 + 状态两行；不透明的底色保证不会和主题绿色标题栏糊在一起 */
+#mdm .mdm-hero {
+	display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+	margin: 10px 0 14px;
+	padding: 12px 16px;
+	background: #fff;
+	border: 1px solid rgba(128,128,128,.18);
+	border-left: 4px solid var(--mdm-accent);
+	border-radius: 10px;
+	box-shadow: 0 1px 4px rgba(0,0,0,.07);
+}
+#mdm .mdm-hero-txt { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+/* 标题不套主题给 h2 的白底卡片，只当普通文字 */
+#mdm .mdm-title {
+	margin: 0 !important; padding: 0 !important;
+	background: transparent !important; border: none !important;
+	border-radius: 0 !important; box-shadow: none !important;
+	font-size: 19px !important; font-weight: 700 !important;
+	line-height: 1.3 !important; color: var(--mdm-accent) !important;
+	text-shadow: none !important;
+}
+#mdm .mdm-top-sub { display: flex; align-items: center; gap: 6px; }
+#mdm .mdm-top-state { font-size: 13px; opacity: .85; }
+#mdm .mdm-spacer { flex: 1; }
+#mdm .mdm-dot { width: 9px; height: 9px; border-radius: 50%; background: #999; }
+#mdm .mdm-dot.on { background: #2ecc71; box-shadow: 0 0 0 3px rgba(46,204,113,.18); }
+#mdm .mdm-dot.off { background: #e74c3c; box-shadow: 0 0 0 3px rgba(231,76,60,.16); }
+#mdm .mdm-ver { margin-left: 8px; font-size: 12px; padding: 1px 8px; border-radius: 10px;
+	border: 1px solid rgba(128,128,128,.45); opacity: .8; }
+
+#mdm .mdm-tabs { display: flex; gap: 4px; border-bottom: 1px solid rgba(128,128,128,.28); margin-bottom: 14px; }
+#mdm .mdm-tab {
+	padding: 9px 16px; border: none; background: transparent; color: inherit;
+	font-size: 14px; cursor: pointer; opacity: .7;
+	border-bottom: 2px solid transparent;
+}
+#mdm .mdm-tab.active { opacity: 1; font-weight: 600; border-bottom-color: var(--mdm-accent); color: var(--mdm-accent); }
+#mdm .mdm-tab:hover { opacity: 1; }
+
+#mdm .mdm-pane { display: block; }
+#mdm .mdm-hide { display: none; }
+
+#mdm .mdm-card {
+	border: 1px solid rgba(128,128,128,.28);
+	border-radius: 8px;
+	padding: 14px 16px 10px;
+	margin-bottom: 14px;
+}
+#mdm .mdm-card-title {
+	display: flex; align-items: center; gap: 8px;
+	font-weight: 600; font-size: 15px;
+	margin-bottom: 12px; padding-bottom: 8px;
+	border-bottom: 1px solid rgba(128,128,128,.18);
+}
+#mdm .mdm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 16px; }
+#mdm .mdm-field { display: flex; flex-direction: column; gap: 4px; }
+#mdm .mdm-field > span { font-size: 12px; opacity: .72; }
+#mdm .mdm-wide { grid-column: 1 / -1; }
+#mdm input[type=color] {
+	width: 100%; height: 34px; box-sizing: border-box; padding: 2px;
+	border: 1px solid rgba(128,128,128,.35); border-radius: 6px;
+	background: transparent; cursor: pointer;
+}
+#mdm input[type=text], #mdm input[type=password], #mdm input:not([type]) {
+	width: 100%; box-sizing: border-box; padding: 7px 9px;
+	border: 1px solid rgba(128,128,128,.35); border-radius: 6px;
+	background: transparent; color: inherit; font-size: 13px;
+}
+#mdm input:focus { outline: none; border-color: var(--mdm-accent); }
+#mdm .mdm-switches { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; margin-top: 12px; }
+#mdm .mdm-sw { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+#mdm .mdm-inline { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+#mdm .mdm-inline input { width: 62px; padding: 5px 8px; }
+#mdm .mdm-hint { font-size: 12px; opacity: .62; margin: 8px 0 4px; line-height: 1.6; }
+#mdm .mdm-btn {
+	padding: 7px 14px; border: 1px solid rgba(128,128,128,.35); border-radius: 6px;
+	background: rgba(128,128,128,.14); color: inherit; font-size: 13px; cursor: pointer;
+}
+#mdm .mdm-btn:hover { background: rgba(128,128,128,.24); }
+#mdm .mdm-ghost { background: transparent; }
+#mdm .mdm-primary { background: var(--mdm-accent); border-color: var(--mdm-accent); color: #fff; font-weight: 600; }
+#mdm .mdm-search {
+	width: 220px; padding: 5px 9px; border: 1px solid rgba(128,128,128,.35);
+	border-radius: 6px; background: transparent; color: inherit; font-size: 13px; font-weight: 400;
+}
+#mdm .mdm-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+#mdm .mdm-table-wrap { overflow-x: auto; }
+#mdm table { width: 100%; border-collapse: collapse; font-size: 13px; }
+#mdm th { text-align: left; font-weight: 600; font-size: 12px; padding: 8px; border-bottom: 1px solid rgba(128,128,128,.25); white-space: nowrap; }
+#mdm td { padding: 6px 8px; border-bottom: 1px solid rgba(128,128,128,.12); vertical-align: middle; }
+#mdm tr:hover td { background: rgba(128,128,128,.07); }
+#mdm .mdm-mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; opacity: .85; }
+#mdm .mdm-spd { font-size: 12px; opacity: .9; white-space: nowrap; }
+#mdm .mdm-tag { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px; border: 1px solid rgba(128,128,128,.35); }
+#mdm .mdm-tag.on { color: #12a150; border-color: rgba(18,161,80,.5); background: rgba(18,161,80,.12); }
+#mdm .mdm-tag.off { opacity: .68; }
+#mdm .mdm-empty { text-align: center; opacity: .6; padding: 18px 0; }
+#mdm td input.memo {
+	width: 100%; box-sizing: border-box; padding: 5px 8px; font-size: 13px;
+	border: 1px dashed rgba(128,128,128,.4); border-radius: 6px; background: transparent; color: inherit;
+}
+#mdm td input.memo:focus { border-style: solid; border-color: var(--mdm-accent); outline: none; }
+#mdm .mdm-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+#mdm .mdm-log {
+	margin: 0; padding: 10px 12px; max-height: 420px; overflow: auto;
+	border: 1px solid rgba(128,128,128,.22); border-radius: 6px;
+	background: rgba(128,128,128,.08);
+	font-family: ui-monospace, Menlo, Consolas, monospace;
+	font-size: 12px; line-height: 1.6; white-space: pre-wrap;
+}
+#mdm .mdm-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+#mdm .mdm-kv {
+	border: 1px solid rgba(128,128,128,.28); border-radius: 8px;
+	padding: 12px 14px; display: flex; flex-direction: column; gap: 6px;
+}
+#mdm .mdm-kv-name { font-size: 12px; opacity: .66; }
+#mdm .mdm-kv-val { font-size: 18px; font-weight: 600; word-break: break-all; }
+#mdm .mdm-colorbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0 4px; }
+#mdm input[type=color] { width: 52px; height: 32px; padding: 0; border: 1px solid rgba(128,128,128,.35); border-radius: 6px; background: transparent; cursor: pointer; }
+#mdm .mdm-swatches { display: flex; gap: 6px; }
+#mdm .mdm-swatch { width: 22px; height: 22px; border-radius: 50%; border: 1px solid rgba(128,128,128,.35); cursor: pointer; }
+#mdm .mdm-preview { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+#mdm .mdm-footer {
+	display: flex; align-items: center; gap: 12px;
+	padding-top: 12px; border-top: 1px solid rgba(128,128,128,.2);
+}
+#mdm .mdm-msg { font-size: 13px; }
+#mdm .mdm-msg.ok { color: #12a150; }
+#mdm .mdm-msg.err { color: #e74c3c; }
+</style>
+
+<script>
+(function() {
+	var BASE = location.pathname.replace(/\/+$/, '');
+	var ROWS = [];
+	var META = null;
+	var DEFAULT_COLOR = '#2a7de1';
+
+	function $(id) { return document.getElementById(id); }
+
+	function esc(s) {
+		return (s === null || s === undefined ? '' : String(s))
+			.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;');
+	}
+
+	function qs(obj) {
+		var p = [];
+		for (var k in obj)
+			p.push(encodeURIComponent(k) + '=' + encodeURIComponent(obj[k] == null ? '' : obj[k]));
+		return p.join('&');
+	}
+
+	function api(act, data) {
+		var q = data ? ('?' + qs(data)) : '';
+		return fetch(BASE + '/' + act + q, { credentials: 'same-origin' })
+			.then(function(r) { return r.json(); });
+	}
+
+	function msg(t, bad) {
+		var el = $('mdm-msg');
+		el.textContent = t;
+		el.className = 'mdm-msg ' + (bad ? 'err' : 'ok');
+		if (!bad) setTimeout(function() { el.textContent = ''; }, 4000);
+	}
+
+	/* ---- 主题色 ---- */
+	function applyColor(c) {
+		if (!c) c = DEFAULT_COLOR;
+		$('mdm').style.setProperty('--mdm-accent', c);
+	}
+
+	var PRESETS = ['#2a7de1', '#18a058', '#d03050', '#f0a020', '#7a5af8', '#e0644a', '#0ea5b7', '#555f6d'];
+
+	function fillDigestTime() {
+		var h = $('digest_hour'), m = $('digest_minute'), i;
+		if (!h || !m) return;
+		for (i = 0; i < 24; i++) h.add(new Option((i < 10 ? '0' : '') + i, String(i)));
+		for (i = 0; i < 60; i += 5) m.add(new Option((i < 10 ? '0' : '') + i, String(i)));
+	}
+
+	function buildSwatches() {
+		var box = $('mdm-swatches');
+		box.innerHTML = PRESETS.map(function(c) {
+			return '<span class="mdm-swatch" data-c="' + c + '" style="background:' + c + '" title="' + c + '"></span>';
+		}).join('');
+		box.addEventListener('click', function(e) {
+			var t = e.target;
+			if (!t.classList.contains('mdm-swatch')) return;
+			var c = t.getAttribute('data-c');
+			$('ui_color').value = c;
+			applyColor(c);
+		});
+	}
+
+	/* ---- 标签页 ---- */
+	function switchTab(name) {
+		var tabs = document.querySelectorAll('#mdm-tabs .mdm-tab');
+		for (var i = 0; i < tabs.length; i++)
+			tabs[i].className = 'mdm-tab' + (tabs[i].getAttribute('data-tab') === name ? ' active' : '');
+
+		['dev', 'cfg', 'sys', 'log', 'ui'].forEach(function(t) {
+			$('pane-' + t).className = 'mdm-pane' + (t === name ? '' : ' mdm-hide');
+		});
+
+		if (name === 'sys') loadSys();
+		if (name === 'cfg') loadRssi();
+		if (name === 'log') loadLog();
+
+		/* 离开日志页就停掉自动刷新，免得在后台一直拉 */
+		if (name !== 'log') stopLogAuto();
+	}
+
+	/* ---- 状态条 ---- */
+	function agoText(sec) {
+		if (sec == null || sec < 0) return '还没跑过检测';
+		if (sec < 90) return '刚刚检测过';
+		if (sec < 3600) return Math.round(sec / 60) + ' 分钟前检测';
+		return Math.round(sec / 3600) + ' 小时前检测';
+	}
+
+	function evText(sec) {
+		if (sec == null || sec < 0) return '还没收到事件';
+		if (sec < 90) return '刚刚有事件';
+		if (sec < 3600) return Math.round(sec / 60) + ' 分钟前有事件';
+		return Math.round(sec / 3600) + ' 小时前有事件';
+	}
+
+	function loadStatus() {
+		api('status').then(function(r) {
+			if (r.version) $('mdm-ver').textContent = 'v' + r.version;
+			var dot = $('mdm-dot');
+			var iv = parseInt(r.interval, 10) || 1;
+			if (r.running) {
+				var overdue = (r.age != null && r.age > iv * 60 + 120);
+				dot.className = 'mdm-dot ' + (overdue ? 'off' : 'on');
+				var evTxt = (r.event_enable === '1')
+					? evText(r.ev_age) : '仅定时对账';
+				$('mdm-state').textContent = '运行中 · 在线 ' + (r.count || 0) + ' 台 · 每 ' + iv + ' 分钟对账 · '
+					+ evTxt + ' · ' + agoText(r.age) + (overdue ? '（数据偏旧，检查日志）' : '');
+			}
+			else if (r.enabled === '1') {
+				dot.className = 'mdm-dot off';
+				$('mdm-state').textContent = '已启用但进程没跑起来，去「日志」看原因';
+			}
+			else {
+				dot.className = 'mdm-dot off';
+				$('mdm-state').textContent = '监控未启用，在「设置」里勾上并保存';
+			}
+		}).catch(function() {});
+	}
+
+	/* ---- 配置 ---- */
+	var FIELDS = ['gw_ip', 'mi_password', 'mi_user', 'interval', 'digest_hour', 'digest_minute',
+		'dd_token', 'dd_keyword', 'dd_secret', 'ui_color',
+		'font_title', 'font_ok', 'font_fail', 'font_info',
+		'log_max_kb', 'log_keep_days',
+		'probe_sec', 'probe_fail', 'silent_grace',
+		'event_port', 'event_key', 'event_grace'];
+	var FLAGS = ['enabled', 'notify_online', 'notify_offline', 'digest_enable', 'digest_devices', 'digest_router',
+		'notify_dingtalk', 'table_format', 'log_enable', 'probe_enable', 'event_enable'];
+
+	function loadConfig() {
+		api('getconfig').then(function(c) {
+			FIELDS.forEach(function(f) {
+				if (c[f] != null && c[f] !== '') $(f).value = c[f];
+			});
+			FLAGS.forEach(function(f) { $(f).checked = (c[f] === '1'); });
+			if (!c.interval) $('interval').value = '5';
+			if (!c.mi_user) $('mi_user').value = 'admin';
+			if (!c.dd_keyword) $('dd_keyword').value = 'hwrt';
+			if (!c.log_max_kb) $('log_max_kb').value = '200';
+			if (!c.log_keep_days) $('log_keep_days').value = '7';
+			if (!c.digest_hour) $('digest_hour').value = '21';
+			if (!c.digest_minute) $('digest_minute').value = '0';
+			if (!c.probe_sec) $('probe_sec').value = '20';
+			if (!c.probe_fail) $('probe_fail').value = '3';
+			if (!c.silent_grace) $('silent_grace').value = '30';
+			if (!c.event_port) $('event_port').value = '5199';
+			if (!c.event_grace) $('event_grace').value = '60';
+								$('ui_color').value = c.ui_color || DEFAULT_COLOR;
+			applyColor(c.ui_color || DEFAULT_COLOR);
+			}).catch(function() {});
+	}
+
+	function saveConfig() {
+		var d = {};
+		FIELDS.forEach(function(f) { d[f] = $(f).value; });
+		FLAGS.forEach(function(f) { d[f] = $(f).checked ? '1' : '0'; });
+		api('save', d).then(function(r) {
+			if (r.ok) { msg('已保存并应用'); setTimeout(loadStatus, 800); }
+			else msg('保存失败：' + (r.error || '未知错误'), true);
+		}).catch(function(e) { msg('保存失败：' + e, true); });
+	}
+
+	/* ---- 设备表 ---- */
+	function render() {
+		var q = ($('mdm-q').value || '').toLowerCase();
+		var tb = $('mdm-rows');
+		var list = ROWS.filter(function(r) {
+			if (!q) return true;
+			return (r.mac + ' ' + r.name + ' ' + (r.memo || '') + ' ' + (r.ip || '')).toLowerCase().indexOf(q) >= 0;
+		});
+
+		if (!list.length) {
+			tb.innerHTML = '<tr><td colspan="7" class="mdm-empty">' +
+				(ROWS.length ? '没有匹配的设备' : '暂无设备记录（等下一次检测，或在工具栏点「立即检测」）') + '</td></tr>';
+		}
+		else {
+			tb.innerHTML = list.map(function(r) {
+				var st = 'off', txt = '离线';
+				if (r.online) {
+					if (r.probe === 'pending') { st = 'off'; txt = '待确认'; }
+					else if (r.probe === 'weak') { st = 'off'; txt = '信号弱'; }
+					else { st = 'on'; txt = '在线'; }
+				}
+				return '<tr data-mac="' + esc(r.mac) + '">' +
+					'<td><span class="mdm-tag ' + st + '">' + txt + '</span></td>' +
+					'<td>' + esc(r.name) + (r.online && r.live ? '<div class="mdm-hint" style="margin:2px 0 0">' + esc(r.live) + '前有活动</div>' : '') + '</td>' +
+					'<td class="mdm-mono">' + esc(r.mac) + '</td>' +
+					'<td class="mdm-mono">' + esc(r.ip || '-') + '</td>' +
+					'<td class="mdm-mono">' + rssiCell(r) + '</td>' +
+					'<td>' + (r.online ? esc(r.dur || '-') : '-') + '</td>' +
+					'<td><input class="memo" data-mac="' + esc(r.mac) + '" value="' + esc(r.memo || '') + '" title="点这里填备注"></td>' +
+					'</tr>';
+			}).join('');
+		}
+
+		$('mdm-rows-info').textContent = '共 ' + ROWS.length + ' 条 · 在线 '
+			+ ROWS.filter(function(r) { return r.online; }).length + ' 台'
+			+ (META && META.ev_ts > 0 ? ' · ' + evText(META.ev_age) : '')
+			+ (META && META.age > 0 ? ' · ' + agoText(META.age) : '');
+	}
+
+	function loadDevices() {
+		api('devices').then(function(r) {
+			if (!r.ok) { msg('读取设备失败：' + (r.error || ''), true); return; }
+			ROWS = r.rows || [];
+			META = r;
+			render();
+			if (!r.fresh) msg('路由器返回的数据已经过期（超过 ' + (r.interval * 60 + 120) + ' 秒没更新），先去「日志」看是不是检测失败了', true);
+		}).catch(function(e) { msg('读取设备失败：' + e, true); });
+	}
+
+	function saveAlias() {
+		var map = {};
+		var inputs = document.querySelectorAll('#mdm-rows input.memo');
+		for (var i = 0; i < inputs.length; i++) {
+			map[inputs[i].getAttribute('data-mac')] = inputs[i].value.trim();
+		}
+
+		var lines = [];
+		ROWS.forEach(function(r) {
+			var nm = map.hasOwnProperty(r.mac) ? map[r.mac] : (r.memo || '');
+			if (nm) lines.push(r.mac + '=' + nm);
+		});
+
+		api('alias', { list: lines.join('\n') }).then(function(r) {
+			if (r.ok) { msg('备注已保存（' + (r.count || 0) + ' 条）'); loadDevices(); }
+			else msg('保存备注失败：' + (r.error || ''), true);
+		}).catch(function(e) { msg('保存备注失败：' + e, true); });
+	}
+
+	/* ---- 路由状态 ---- */
+	var SYS_LABELS = {
+		model: '路由器型号', firmware: '固件版本',
+		cpu_usage: 'CPU 使用率', load: 'CPU 负载（1 分钟）',
+		mem: '内存占用', mem_total: '内存总量', temp: '温度', uptime: '运行时长',
+		online: '在线设备', all: '已知设备',
+		wan_proto: '拨号方式', wan_gw: 'WAN 网关', wan_dns: 'WAN DNS',
+		checked: '读数时间'
+	};
+
+	function humanUp(v) {
+		var n = parseInt(v, 10);
+		if (isNaN(n)) return v || '-';
+		var d = Math.floor(n / 86400), h = Math.floor((n % 86400) / 3600), m = Math.floor((n % 3600) / 60);
+		if (d > 0) return d + '天' + h + '小时';
+		if (h > 0) return h + '小时' + m + '分';
+		return m + '分';
+	}
+
+	function loadSys() {
+		var box = $('mdm-sys-cards');
+		box.innerHTML = '<div class="mdm-kv"><span class="mdm-kv-name">状态</span><span class="mdm-kv-val">读取中…</span></div>';
+		Promise.all([api('sys'), api('status')]).then(function(res) {
+			var r = res[0] || {}, st = res[1] || {};
+			var parts = [];
+			function kv(k, v) {
+				parts.push('<div class="mdm-kv"><span class="mdm-kv-name">' + k + '</span><span class="mdm-kv-val">' + esc(v) + '</span></div>');
+			}
+			kv('插件版本', 'v' + (st.version || '?'));
+			kv('监控服务', st.running ? '运行中' : (st.enabled === '1' ? '已启用但未运行' : '未启用'));
+			kv('事件通道', st.event_enable === '1' ? ('端口 ' + st.event_port + ' · ' + evText(st.ev_age)) : '仅定时对账');
+			var _ps = parseInt(st.probe_sec, 10) || 20;
+			var _pf = parseInt(st.probe_fail, 10) || 3;
+			var _sg = parseInt(st.silent_grace, 10) || 30;
+			var _eta = Math.round((_ps * _pf + _sg) / 6) / 10;
+			kv('快速探活', st.probe_enable === '1' ? (_ps + ' 秒/拍 · 阈值 ' + _pf + ' · 约 ' + _eta + ' 分钟判死') : '关闭');
+			kv('小米侧心跳', (st.probe_hb != null && parseInt(st.probe_hb, 10) >= 0) ? (parseInt(st.probe_hb, 10) + ' 秒前') : '未部署');
+			kv('RSSI 实时值', (parseInt(st.rssi, 10) || 0) + ' 台');
+			if (r.ok === false) {
+				kv('小米路由', r.error || '读取失败');
+			}
+			else {
+				var it = r.items || {};
+				for (var k in SYS_LABELS) {
+					var v = it[k];
+					if (v == null || v === '' || v === 'null') continue;
+					if (k === 'uptime' && /^[0-9.]+$/.test(String(v))) v = humanUp(v);
+					else if (k === 'mem' && String(v).indexOf('%') < 0) v = v + '%';
+					else if (k === 'mem_total' && /^[0-9]+$/.test(String(v))) v = v + 'MB';
+					kv(SYS_LABELS[k], v);
+				}
+			}
+			box.innerHTML = parts.length ? parts.join('') :
+				'<div class="mdm-kv"><span class="mdm-kv-name">提示</span><span class="mdm-kv-val">没有可显示的状态</span></div>';
+		}).catch(function(e) {
+			box.innerHTML = '<div class="mdm-kv"><span class="mdm-kv-name">读取失败</span><span class="mdm-kv-val">' + esc(e) + '</span></div>';
+		});
+	}
+
+
+	/* ---- 快速探活：只读信号状态 ---- */
+	function rssiCell(r) {
+		if (r.type === 'line' || r.type === 'wired')
+			return '<span class="mdm-tag" style="opacity:.8">有线</span>';
+		if (r.rssi == null || r.rssi === '') return '<span class="mdm-hint">-</span>';
+		var v = parseInt(r.rssi, 10);
+		if (isNaN(v) || v === 0) return '<span class="mdm-hint">无信号</span>';
+		var color = v >= -55 ? '#92D050' : (v >= -70 ? '#e0a800' : '#FF6666');
+		var bars = v >= -55 ? 4 : (v >= -65 ? 3 : (v >= -75 ? 2 : 1));
+		var fill = '';
+		for (var i = 0; i < 4; i++)
+			fill += '<span style="display:inline-block;width:3px;margin-left:1px;background:' +
+				(i < bars ? color : '#ddd') + ';height:' + (4 + i * 3) + 'px;vertical-align:bottom"></span>';
+		return '<span style="color:' + color + '">' + v + '</span>' + fill;
+	}
+
+	function loadRssi() {
+		api('rssi').then(function(r) {
+			var rows = (r && r.rows) || [];
+			var total = parseInt(r && r.total, 10) || rows.length;
+			$('mdm-rssi-sum').textContent = rows.length
+				? ('当前 ' + rows.length + ' / ' + total + ' 台在线设备有实时信号')
+				: '当前没有设备上报信号（小米侧脚本未部署或刚重启）';
+			$('mdm-rssi-rows').innerHTML = rows.length ? rows.map(function(x) {
+				return '<tr><td>' + esc(x.name || '-') + '</td>' +
+					'<td class="mdm-mono">' + esc(x.ip || '-') + '</td>' +
+					'<td class="mdm-mono">' + esc(x.mac) + '</td>' +
+					'<td>' + rssiCell(x) + '</td></tr>';
+			}).join('') : '<tr><td colspan="4" class="mdm-empty">暂无数据</td></tr>';
+		}).catch(function() {
+			$('mdm-rssi-sum').textContent = '读取失败';
+		});
+	}
+
+	$('mdm-rssi-refresh').addEventListener('click', loadRssi);
+
+	/* ---- 日志 ---- */
+	var logRaw = '';
+
+	function levelMatch(l, preset) {
+		if (preset === 'ALL') return true;
+		if (preset === 'PE') return l === 'P' || l === 'E';
+		if (preset === 'P') return l === 'P';
+		if (preset === 'E') return l === 'E';
+		if (preset === 'O') return l === 'I' || l === 'W';
+		if (preset === 'D') return l === 'D';
+		return true;
+	}
+
+	function renderLog() {
+		var preset = $('mdm-log-level').value;
+		var txt = logRaw || '';
+		var out = txt.split('\n').filter(function(line) {
+			if (!line) return false;
+			var m = line.match(/\[([PEWID])\]/);
+			return levelMatch(m ? m[1] : 'I', preset);
+		}).join('\n');
+		$('mdm-log').textContent = out || '（当前筛选下没有记录）';
+	}
+
+	function loadLog() {
+		fetch(BASE + '/log', { credentials: 'same-origin' })
+			.then(function(r) { return r.text(); })
+			.then(function(t) { logRaw = t || ''; renderLog(); })
+			.catch(function() {});
+	}
+
+	$('mdm-log-level').addEventListener('change', renderLog);
+
+	/* ---- 事件 ---- */
+	document.querySelectorAll('#mdm-tabs .mdm-tab').forEach(function(b) {
+		b.addEventListener('click', function() { switchTab(b.getAttribute('data-tab')); });
+	});
+
+	$('mdm-save').addEventListener('click', saveConfig);
+	$('mdm-save-alias').addEventListener('click', saveAlias);
+	$('mdm-q').addEventListener('input', render);
+	$('mdm-sys-refresh').addEventListener('click', loadSys);
+	$('mdm-log-refresh').addEventListener('click', loadLog);
+
+	/* 日志页自动刷新：勾上就每 10 秒拉一次，切到别的标签页自动停 */
+	var logTimer = null;
+
+	function stopLogAuto() {
+		if (logTimer) { clearInterval(logTimer); logTimer = null; }
+		var cb = $('mdm-log-auto');
+		if (cb) cb.checked = false;
+	}
+
+	function startLogAuto() {
+		stopLogAuto();
+		loadLog();
+		logTimer = setInterval(loadLog, 10000);
+		$('mdm-log-auto').checked = true;
+	}
+
+	$('mdm-log-auto').addEventListener('change', function() {
+		if (this.checked) startLogAuto();
+		else stopLogAuto();
+	});
+
+	$('ui_color').addEventListener('input', function() { applyColor(this.value); });
+	$('mdm-color-reset').addEventListener('click', function() {
+		$('ui_color').value = DEFAULT_COLOR;
+		applyColor(DEFAULT_COLOR);
+	});
+
+	$('mdm-font-reset').addEventListener('click', function() {
+		$('font_title').value = '#6A65FF';
+		$('font_ok').value = '#92D050';
+		$('font_fail').value = '#FF6666';
+		$('font_info').value = '#76CCFF';
+		msg('已恢复默认配色，记得点「保存并应用」');
+	});
+
+	$('mdm-fill').addEventListener('click', function() {
+		var inputs = document.querySelectorAll('#mdm-rows input.memo');
+		for (var i = 0; i < inputs.length; i++) {
+			if ((inputs[i].value || '').trim()) continue;
+			var mac = inputs[i].getAttribute('data-mac');
+			var row = ROWS.filter(function(r) { return r.mac === mac; })[0];
+			if (row && row.xname) inputs[i].value = row.xname;
+		}
+		msg('已填充空备注，记得点「保存备注」');
+	});
+
+	$('mdm-rows').addEventListener('keydown', function(e) {
+		if (e.target && e.target.classList.contains('memo') && e.key === 'Enter') {
+			e.preventDefault();
+			saveAlias();
+		}
+	});
+
+	$('mdm-check').addEventListener('click', function() {
+		$('mdm-check').disabled = true;
+		api('check').then(function(r) {
+			$('mdm-check').disabled = false;
+			msg(r.output ? ('检测完成：' + r.output.slice(0, 120)) : '检测完成');
+			loadDevices(); loadStatus();
+		}).catch(function(e) {
+			$('mdm-check').disabled = false;
+			msg('检测失败：' + e, true);
+		});
+	});
+
+	$('mdm-test').addEventListener('click', function() {
+		api('test').then(function(r) {
+			msg('已发测试推送' + (r.output ? '：' + r.output.slice(0, 120) : ''));
+			loadLog();
+		}).catch(function(e) { msg('测试失败：' + e, true); });
+	});
+
+	$('mdm-clearlog').addEventListener('click', function() {
+		api('clearlog').then(function() { $('mdm-log').textContent = '（空）'; });
+	});
+
+	fillDigestTime();
+	buildSwatches();
+	loadConfig();
+	loadStatus();
+	loadRssi();
+	loadDevices();
+})();
+</script>
+
+{% include('footer') %}

@@ -1,0 +1,99 @@
+{
+  "admin/services/mi-device-monitor": {
+    "title": "小米设备监控",
+    "order": 70,
+    "action": {
+      "type": "template",
+      "path": "mi-device-monitor/overview"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-mi-device-monitor"
+      ]
+    }
+  },
+  "admin/services/mi-device-monitor/getconfig": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_getconfig"
+    }
+  },
+  "admin/services/mi-device-monitor/save": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_save"
+    }
+  },
+  "admin/services/mi-device-monitor/alias": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_alias"
+    }
+  },
+  "admin/services/mi-device-monitor/check": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_check"
+    }
+  },
+  "admin/services/mi-device-monitor/devices": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_devices"
+    }
+  },
+  "admin/services/mi-device-monitor/sys": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_sys"
+    }
+  },
+  "admin/services/mi-device-monitor/digest": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_digest"
+    }
+  },
+  "admin/services/mi-device-monitor/test": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_test"
+    }
+  },
+  "admin/services/mi-device-monitor/log": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_log"
+    }
+  },
+  "admin/services/mi-device-monitor/clearlog": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_clearlog"
+    }
+  },
+  "admin/services/mi-device-monitor/status": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_status"
+    }
+  },
+  "admin/services/mi-device-monitor/rssi": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_rssi"
+    }
+  }
+}

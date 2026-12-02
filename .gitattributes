@@ -1,0 +1,10 @@
+# 路由器脚本/模板必须是 LF，否则 ash 会报 \r 错误
+* text=auto eol=lf
+*.sh text eol=lf
+*.tpl text eol=lf
+*.uc text eol=lf
+*.ut text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.tsv text eol=lf

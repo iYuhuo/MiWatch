@@ -1,0 +1,9 @@
+# 忽略本地配置与构建产物
+deploy_gui.json
+*.ipk
+__pycache__/
+*.pyc
+*.pyo
+.tmp/
+.pylibs/
+*.log

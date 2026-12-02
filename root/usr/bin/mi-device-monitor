@@ -1,0 +1,1776 @@
+#!/bin/sh
+# mi-device-monitor worker
+# 通过小米路由后台 API 读取全部在线设备（含 WiFi 终端），
+# 输出：设备上线提醒 / 设备下线提醒（含在线时长）/ 每日在线时长汇总
+# 依赖：curl、jq；钉钉加签额外需要 openssl（缺失时降级为关键词校验）
+
+CONF="mi-device-monitor"
+CONFFILE="${MI_CONF:-/etc/config/mi-device-monitor}"
+RUNDIR="${MI_RUNDIR:-/tmp/mi-device-monitor}"
+STATE="$RUNDIR/devices.tsv"          # mac <TAB> 上线时间 <TAB> 最后在线 <TAB> ip <TAB> 小米名称 <TAB> 信号
+LOG="$RUNDIR/monitor.log"
+DIGEST_MARK="$RUNDIR/digest.date"
+PEND="$RUNDIR/off_pending.tsv"      # mac <TAB> 断开时间 <TAB> ip <TAB> 小米名称 <TAB> 原因
+PROBE="$RUNDIR/probe.tsv"           # mac <TAB> 连续失败 <TAB> 曾通过 <TAB> 最后通过 <TAB> 连续缺席 <TAB> 状态 <TAB> 信号
+PRES="$RUNDIR/pres"                 # 每台设备一次 ping 的结果落盘（快速探活用）
+STOK="$RUNDIR/stok"                 # 小米后台会话缓存：token <TAB> 时间
+ARP_OK="$RUNDIR/arp_ok"             # 小米侧上报的「还活着」MAC（一行一个）
+ARP_LOST="$RUNDIR/arp_lost"         # 小米侧上报告知「已消失」的 MAC（一行一个）
+ARP_HB="$RUNDIR/arp_hb"             # 小米侧上报的心跳时间
+RSSI="$RUNDIR/rssi.tsv"             # 小米侧 hostapd 上报：mac <TAB> rssi <TAB> 时间
+SYSNFO="$RUNDIR/sysinfo"            # 小米侧真实系统指标：cpu/load/mem/mt/temp/ts
+TYPES="$RUNDIR/types.tsv"           # 设备连接类型：mac <TAB> wifi/line（小米 device_list 接口）
+TOMB="$RUNDIR/off_recent.tsv"       # 刚判死不久的设备：mac <TAB> 时间 <TAB> 原因 <TAB> ip <TAB> 名称
+FORCE="$RUNDIR/force_check"         # 存在即要求立刻做一次完整对账
+LOCK="$RUNDIR/lock"                 # event 与 check 都要改 devices.tsv，用目录锁串行
+TAB=$(printf '\t')
+
+mkdir -p "$RUNDIR" 2>/dev/null
+
+# ── 基础工具 ──────────────────────────────────────────
+
+log() {
+	# 设置里关了「记录运行日志」就整条跳过，钉钉推送不受影响
+	[ "$(cfg log_enable)" = "0" ] && return 0
+	# 等级：P=推送记录 E=错误 W=警告 I=信息 D=调试（心跳类，页面默认隐藏）
+	local lv
+	case "$*" in
+		*钉钉推送*|*已推送在线时长*|*Bark*推送*|*设备上线*|*设备下线*|*设备恢复在线*) lv=P ;;
+		*失败*|*错误*|*异常*) lv=E ;;
+		*小米侧探活上报*) lv=D ;;
+		*忽略*|*跳过*|*宽限*|*待确认*|*信号弱*|*未部署*) lv=W ;;
+		*) lv=I ;;
+	esac
+	echo "$(date '+%Y-%m-%d %H:%M:%S') [$lv] $*" >> "$LOG"
+}
+
+# 先按大小裁（超过 log_max_kb 就只留最后 200 行），再按保留天数归档
+trim_log() {
+	[ -f "$LOG" ] || return 0
+
+	local mb
+	mb=$(cfg log_max_kb)
+	[ -n "$mb" ] || mb=200
+	case "$mb" in ''|*[!0-9]*) mb=200 ;; esac
+
+	local sz
+	sz=$(wc -c < "$LOG" 2>/dev/null)
+	if [ "${sz:-0}" -gt $((mb * 1024)) ]; then
+		tail -n 200 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	fi
+
+	local kd
+	kd=$(cfg log_keep_days)
+	[ -n "$kd" ] || kd=7
+	case "$kd" in ''|*[!0-9]*) kd=7 ;; esac
+
+	# 保留天数：拿日志第一行的日期判断（这台固件没有 stat，用日志自带时间戳最稳）
+	if [ "$kd" -gt 0 ] && [ -s "$LOG" ]; then
+		local fday fsec age
+		fday=$(head -n 1 "$LOG" 2>/dev/null | awk '{print $1}')
+		case "$fday" in
+			[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+			*) return 0 ;;
+		esac
+		fsec=$(date -d "$fday 00:00:00" +%s 2>/dev/null)
+		case "$fsec" in ''|*[!0-9]*) return 0 ;; esac
+		age=$(( $(date +%s) - fsec ))
+		if [ "$age" -gt $((kd * 86400)) ]; then
+			mv "$LOG" "$LOG.old" 2>/dev/null
+			: > "$LOG"
+		fi
+	fi
+
+	return 0
+}
+
+cfg() {
+	uci -q get "$CONF.main.$1" 2>/dev/null
+}
+
+# 取一个整数配置项并钳到 [最小, 最大]；空/非数字一律回默认值
+cfg_num() { # $1=项  $2=默认  $3=最小  $4=最大
+	local v="$2"
+	[ -n "$1" ] && v=$(cfg "$1")
+	[ -n "$v" ] || v="$2"
+	case "$v" in ''|*[!0-9]*) v="$2" ;; esac
+	[ "$v" -ge "$3" ] 2>/dev/null || v="$3"
+	[ "$v" -le "$4" ] 2>/dev/null || v="$4"
+	echo "$v"
+}
+
+# 设备备注（配置里一行一条：list item 'aa:bb:cc=示例设备'）
+alias_of() {
+	[ -f "$CONFFILE" ] || return 0
+	awk -F"'" -v m="$1" '
+		/^[[:space:]]*list item/ {
+			split($2, a, "=")
+			if (tolower(a[1]) == m && a[2] != "") { print a[2]; exit }
+		}' "$CONFFILE"
+}
+
+# 名称优先级：备注 > 小米上报的设备名 > MAC
+device_name() {
+	local mac="$1" xname="$2" a
+	a=$(alias_of "$mac")
+	if [ -n "$a" ]; then echo "$a"; return 0; fi
+	if [ -n "$xname" ] && [ "$xname" != "-" ]; then echo "$xname"; return 0; fi
+	echo "$mac"
+}
+
+# 秒 → 人性化时长
+human_dur() {
+	local s="$1" d h m
+	[ "$s" -ge 0 ] 2>/dev/null || s=0
+	d=$((s / 86400))
+	h=$(((s % 86400) / 3600))
+	m=$(((s % 3600) / 60))
+	if [ "$d" -gt 0 ]; then
+		echo "${d}天${h}小时${m}分"
+	elif [ "$h" -gt 0 ]; then
+		echo "${h}小时${m}分"
+	else
+		echo "${m}分"
+	fi
+}
+
+# 去掉数字前后的空白（wc -l 会带空格）
+trim_num() {
+	echo "$1" | tr -cd '0-9'
+}
+
+# ── 推送配色（与 PushBot 一致的 <font color> 写法）────
+# 钉钉 markdown 认 HTML 的 <font color=#RRGGBB> 标签，PushBot 就是靠这个上色
+
+color_of() {   # $1=uci 项  $2=默认色
+	local c d
+	c=$(cfg "$1")
+	d="$2"
+	if echo "$c" | grep -qE '^#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$'; then
+		echo "$c"
+	else
+		echo "$d"
+	fi
+}
+
+cize() {       # $1=颜色  $2=文字
+	printf '<font color=%s>%s</font>' "$1" "$2"
+}
+
+use_table() {  # 1=markdown 表格  0=引用块；只有明确设成 1 才算开，避免没配过的机器默认成表格
+	local v
+	v=$(cfg table_format)
+	case "$v" in
+		1|on|true|yes) echo 1 ;;
+		*) echo 0 ;;
+	esac
+}
+
+# 单行文案：定时检测和事件两条路都走这里，避免两处排版跑偏
+row_online() {  # $1=名称 $2=IP $3=MAC
+	if [ "$(use_table)" = "1" ]; then
+		printf '| %s | %s | %s |\n' "$(cize "$(color_of font_ok '#92D050')" "**$1**")" "${2:--}" "$3"
+	else
+		printf '> %s  ·  IP %s  ·  %s\n\n' "$(cize "$(color_of font_ok '#92D050')" "**$1**")" "${2:--}" "$3"
+	fi
+}
+
+row_offline() { # $1=名称 $2=时长 $3=IP $4=原因码（可选：GONE/SILENT/KICK）
+	local tag
+
+	tag=''
+	case "${4:-}" in
+		GONE)   tag=" $(cize "$(color_of font_muted '#888888')" '未检测到')" ;;
+		SILENT) tag=" $(cize "$(color_of font_warn '#FFA500')" '无响应')" ;;
+		KICK)   tag=" $(cize "$(color_of font_fail '#FF6666')" '被踢')" ;;
+		*)      tag='' ;;
+	esac
+
+	if [ "$(use_table)" = "1" ]; then
+		printf '| %s%s | %s | %s |\n' "$(cize "$(color_of font_fail '#FF6666')" "**$1**")" "$tag" "$2" "${3:--}"
+	else
+		printf '> %s%s\n> 在线时长：**%s**\n> IP：%s\n\n' "$(cize "$(color_of font_fail '#FF6666')" "**$1**")" "$tag" "$2" "${3:--}"
+	fi
+}
+
+# 原因码 → 给人看的词（也用在日志里）
+reason_text() {
+	case "${1:-}" in
+		GONE)     echo '未检测到' ;;
+		SILENT)   echo '无响应' ;;
+		KICK)     echo '被踢' ;;
+		DISALLOW) echo '被拒绝接入' ;;
+		*)        echo '断开' ;;
+	esac
+}
+
+# 整条正文：表格布局用三横线分隔（钉钉对 :- 这种两字符分隔行不保证认），
+# 且只有开关打开时才出表头，否则一律走引用块
+msg_online() {  # $1=在线台数  $2=行内容  $3=后缀（如 " · 事件实时"）
+	if [ "$(use_table)" = "1" ]; then
+		printf '> %s · 当前在线 **%s** 台%s\n\n| 设备 | IP | MAC |\n| --- | --- | --- |\n%s' \
+			"$(date '+%m-%d %H:%M')" "$1" "$3" "$2"
+	else
+		printf '> %s · 当前在线 **%s** 台%s\n\n%s' \
+			"$(date '+%m-%d %H:%M')" "$1" "$3" "$2"
+	fi
+}
+
+msg_offline() { # $1=在线台数  $2=行内容  $3=后缀
+	if [ "$(use_table)" = "1" ]; then
+		printf '> %s · 当前在线 **%s** 台%s\n\n| 设备 | 在线时长 | IP |\n| --- | --- | --- |\n%s' \
+			"$(date '+%m-%d %H:%M')" "$1" "$3" "$2"
+	else
+		printf '> %s · 当前在线 **%s** 台%s\n\n%s' \
+			"$(date '+%m-%d %H:%M')" "$1" "$3" "$2"
+	fi
+}
+
+# ── 并发锁（event 与 check 都会改 devices.tsv）──────
+# 用目录当锁；持锁进程死了就按 pid 判断并回收，避免卡死
+lock_acquire() {
+	local i=0 hp
+	while true; do
+		if mkdir "$LOCK" 2>/dev/null; then
+			echo $$ > "$LOCK/pid" 2>/dev/null
+			return 0
+		fi
+		hp=$(cat "$LOCK/pid" 2>/dev/null)
+		if [ -n "$hp" ] && ! kill -0 "$hp" 2>/dev/null; then
+			rm -rf "$LOCK" 2>/dev/null
+			continue
+		fi
+		i=$((i + 1))
+		if [ "$i" -ge 150 ]; then
+			log "等锁 15 秒未拿到，本轮降级不加锁继续"
+			return 0
+		fi
+		sleep 0.1
+	done
+}
+
+lock_release() {
+	# 只删自己建的锁，别把别人的锁摘了
+	if [ -f "$LOCK/pid" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then
+		rm -rf "$LOCK" 2>/dev/null
+	fi
+}
+
+# ── 挂起的下线（宽限期内回连就撤销）───────────────
+pend_ts() { # $1=mac  → 打印断开时间
+	[ -f "$PEND" ] || return 0
+	awk -F'\t' -v k="$1" '$1==k { print $2; exit }' "$PEND" 2>/dev/null
+}
+
+pend_del() {
+	[ -f "$PEND" ] || return 0
+	awk -F'\t' -v k="$1" '$1!=k' "$PEND" > "$PEND.tmp" 2>/dev/null && mv "$PEND.tmp" "$PEND"
+}
+
+pend_set() { # $1=mac $2=断开时间 $3=ip $4=名称 $5=原因
+	pend_del "$1"
+	printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "${3:--}" "${4:-}" "${5:-DISASSOC}" >> "$PEND"
+}
+
+pend_reason() { # $1=mac  → GONE / SILENT / KICK / DISASSOC
+	[ -f "$PEND" ] || return 0
+	awk -F'\t' -v k="$1" '$1==k { print ($5 == "" ? "DISASSOC" : $5); exit }' "$PEND" 2>/dev/null
+}
+
+# 挂起项该等多久：被踢/静默用较短宽限，DISASSOC 沿用 event_grace
+pend_grace() { # $1=原因
+	case "${1:-DISASSOC}" in
+		DISASSOC) event_grace ;;
+		*) silent_grace ;;
+	esac
+}
+
+# ── devices.tsv 读写小工具 ──────────────────────────
+state_has() {
+	[ -f "$STATE" ] || return 1
+	awk -F'\t' -v k="$1" '$1==k { f=1 } END { exit (f ? 0 : 1) }' "$STATE" 2>/dev/null
+}
+
+state_get() { # $1=mac  $2=字段号（2=上线 3=最后 4=ip 5=名称）
+	[ -f "$STATE" ] || return 0
+	awk -F'\t' -v k="$1" -v f="$2" '$1==k { print $f; exit }' "$STATE" 2>/dev/null
+}
+
+state_del() {
+	[ -f "$STATE" ] || return 0
+	awk -F'\t' -v k="$1" '$1!=k' "$STATE" > "$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE"
+}
+
+state_upsert() { # $1=mac $2=上线 $3=最后 $4=ip $5=名称 [$6=信号]（存在则只改后面的字段）
+	if state_has "$1"; then
+		awk -F'\t' -v k="$1" -v l="$3" -v ip="$4" -v xn="$5" -v rs="$6" 'BEGIN{OFS="\t"} {
+			if ($1==k) {
+				$3=l
+				if (ip!="" && ip!="-") $4=ip
+				if (xn!="") $5=xn
+				if (rs!="") $6=rs
+			}
+			print
+		}' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+	else
+		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:--}" "${5:-}" "${6:-}" >> "$STATE"
+	fi
+}
+
+event_grace() {
+	cfg_num event_grace 60 0 600
+}
+
+# 静默/被踢判定的宽限（比 DISASSOC 短：这两条本身就已是"人走了"的证据）
+silent_grace() {
+	cfg_num silent_grace 30 0 600
+}
+
+# 快速探活（1.9）：总开关 / 采样秒 / 判死连续次数 / 跳过名单
+probe_on() {
+	[ "$(cfg probe_enable)" = "1" ] && echo 1 || echo 0
+}
+
+probe_sec() { cfg_num probe_sec 20 10 300 ; }
+probe_fail() { cfg_num probe_fail 3 2 20 ; }
+
+# 实时 rssi 的有效窗口：跟着探活周期放大，避免周期调大后两拍之间证据先过期。
+# 下限 90 秒（周期 <=60 秒时维持原行为），周期更大时按 1.5 倍走。
+probe_win_sec() {
+	local s w
+	s=$(probe_sec)
+	w=$((s + s / 2))
+	[ "$w" -lt 90 ] && w=90
+	echo "$w"
+}
+
+# 小米侧「还能 ping 通」名单的有效窗口：容忍连续 3 拍没上报
+arp_win_sec() {
+	local s w
+	s=$(probe_sec)
+	w=$((s * 3))
+	[ "$w" -lt 180 ] && w=180
+	echo "$w"
+}
+
+# probe_skip 是 uci list（一行一个 MAC），命中则永不据 ping 判死
+probe_skip_has() { # $1=mac
+	[ -f "$CONFFILE" ] || return 1
+	awk -F"'" -v m="$1" '
+		/^[[:space:]]*list probe_skip/ {
+			if (tolower($2) == m) { f = 1; exit }
+		}
+		END { exit (f ? 0 : 1) }' "$CONFFILE" 2>/dev/null
+}
+
+# ── probe.tsv：每台设备的探活记账 ─────────────────────
+# 列：mac  连续失败  曾通过(1/0)  最后通过时间  连续缺席  状态(ok/silent)  信号  曾经有信号(1/0)
+# 第 8 列「曾经有信号」用来区分「无线设备信号变 0」和「有线/IoT 本来就报不出信号」：
+# 后者永远不能用信号判死，否则会被当成走远的手机。
+probe_get() { # $1=mac  $2=字段号(2=连续失败 3=曾通过 4=最后通过 5=连续缺席 6=状态 7=信号 8=曾有信号)
+	[ -f "$PROBE" ] || return 0
+	awk -F'\t' -v k="$1" -v f="$2" '$1==k { print $f; exit }' "$PROBE" 2>/dev/null
+}
+
+probe_set() { # $1=mac $2=连续失败 $3=曾通过 $4=最后通过 $5=连续缺席 $6=状态 $7=信号 $8=曾有信号
+	if [ -f "$PROBE" ]; then
+		awk -F'\t' -v k="$1" -v f="$2" -v o="$3" -v t="$4" -v mi="$5" -v st="$6" -v rs="$7" -v sw="$8" \
+			'BEGIN{OFS="\t"} {
+				if ($1==k) { $2=f; $3=o; $4=t; $5=mi; $6=st; $7=rs; $8=sw }
+				print
+			}' "$PROBE" > "$PROBE.tmp" 2>/dev/null && mv "$PROBE.tmp" "$PROBE"
+		return 0
+	fi
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" >> "$PROBE"
+}
+
+probe_del() {
+	[ -f "$PROBE" ] || return 0
+	awk -F'\t' -v k="$1" '$1!=k' "$PROBE" > "$PROBE.tmp" 2>/dev/null && mv "$PROBE.tmp" "$PROBE"
+}
+
+# 对账看到一台设备还在：清失败计数、记下信号，但不动「曾通过」和「最后通过」
+# （这两个只由 ping 判定）。「曾经有信号」只升不降：一旦见过非零信号，
+# 这台设备就是无线的，之后信号变 0 才有意义。
+probe_mark_ok() { # $1=mac $2=信号
+	local f o t saw
+	f=$(probe_get "$1" 2)
+	o=$(probe_get "$1" 3)
+	t=$(probe_get "$1" 4)
+	saw=$(probe_get "$1" 8)
+	[ -n "$f" ] || f=0
+	[ -n "$o" ] || o=0
+	[ -n "$t" ] || t=0
+	[ -n "$saw" ] || saw=0
+	case "$2" in
+		''|'-'|0|0.0) ;;
+		*) saw=1 ;;
+	esac
+	probe_set "$1" 0 "$o" "$t" 0 ok "${2:-}" "$saw"
+}
+
+# ── 墓碑：刚判死的设备别又被当成「新上线」推一遍 ─────────
+# 小米的列表在我们判死之后还会把这一行挂 10~30 分钟，没了墓碑就会变成
+# 「下线 → 5 分钟后新上线 → 再下线」来回刷屏。
+# 列：mac  判死时间  原因  ip  名称  曾经 ping 通过(1/0)
+TOMB_TTL=600
+
+tomb_add() { # $1=mac $2=时间 $3=原因 $4=ip $5=名称 $6=曾 ping 通
+	tomb_prune
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:--}" "${5:-}" "${6:-0}" >> "$TOMB"
+}
+
+# 墓碑仍然有效则输出 1（$2 可选：只要该原因）
+tomb_fresh() {
+	[ -f "$TOMB" ] || return 1
+	local now f
+	now=$(date +%s)
+	f=$(awk -F'\t' -v k="$1" -v n="$now" -v t="$TOMB_TTL" '$1==k && (n-$2) < t { print $6; exit }' "$TOMB" 2>/dev/null)
+	[ -n "$f" ] || return 1
+	echo "$f"
+	return 0
+}
+
+tomb_del() {
+	[ -f "$TOMB" ] || return 0
+	awk -F'\t' -v k="$1" '$1!=k' "$TOMB" > "$TOMB.tmp" 2>/dev/null && mv "$TOMB.tmp" "$TOMB"
+}
+
+tomb_prune() {
+	[ -f "$TOMB" ] || return 0
+	local now
+	now=$(date +%s)
+	awk -F'\t' -v n="$now" -v t="$TOMB_TTL" '(n-$2) < t' "$TOMB" > "$TOMB.tmp" 2>/dev/null && mv "$TOMB.tmp" "$TOMB"
+}
+
+# 已过宽限的挂起项真正判下线（调用方必须已持锁）
+# 下线推送去重：同一个备注别名的多条 MAC 只推一条
+# 返回 "mac1 mac2 ..." 的去重名单（同别名的只留第一条）
+dedup_offline_names() {
+	local pend_file="$1" seen_names=""
+	while IFS="$TAB" read -r mac ts ip xname reason; do
+		[ -n "$mac" ] || continue
+		local name=$(device_name "$mac" "$xname")
+		if echo " $seen_names " | grep -q " $name "; then
+			continue
+		fi
+		seen_names="$seen_names $name"
+		echo "$mac"
+	done < "$pend_file"
+}
+
+
+# 检查同一备注别名的其它 MAC 是否仍在线（用于抑制「换链路」造成的误报）
+# $1=当前mac（小写） $2=设备显示名 → 输出第一个在线的兄弟 MAC（无则无输出）
+alias_siblings_online() {
+	local cur="$1" lname xname mac
+	# 把名字转小写，用于不区分大小写比对
+	lname=$(echo "$2" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+	[ -f "$CONFFILE" ] || return 0
+	awk -F"'" -v CUR="$cur" -v LNAME="$lname" '
+		/^[[:space:]]*list item/ {
+			split($2, a, "=")
+			mac = tolower(a[1])
+			if (mac == "" || mac == CUR) next
+			nm = a[2]
+			gsub(/[A-Z]/, "", nm)   # 不好用，改用自定义小写
+		}' "$CONFFILE" 2>/dev/null   # placeholder – use shell loop below
+	while IFS= read -r line; do
+		case "$line" in *"list item"*) ;; *) continue ;; esac
+		mac=$(printf '%s' "$line" | sed "s/.*list item '\([0-9A-Fa-f:]*\)=.*/\1/" | tr 'A-Z' 'a-z')
+		xname=$(printf '%s' "$line" | sed "s/.*list item '[^']*=\(.*\)'.*/\1/")
+		[ -n "$mac" ] && [ -n "$xname" ] || continue
+		[ "$mac" = "$cur" ] && continue
+		# 名字比对（忽略大小写）
+		if echo "$xname" | tr 'A-Z' 'a-z' | grep -qF "$lname"; then
+			state_has "$mac" && echo "$mac" && return 0
+		fi
+	done < "$CONFFILE"
+}
+
+commit_pending_locked() {
+	local mac ts since ip xname dur now name hm qm n_now reason gs rt cap pingcap
+
+	mac="$1"
+	ts=$(pend_ts "$mac")
+	[ -n "$ts" ] || return 0
+
+	reason=$(pend_reason "$mac")
+	gs=$(pend_grace "$reason")
+
+	now=$(date +%s)
+	[ $((now - ts)) -ge "$gs" ] || return 0
+
+	if ! state_has "$mac"; then
+		pend_del "$mac"
+		return 0
+	fi
+
+	since=$(state_get "$mac" 2)
+	ip=$(state_get "$mac" 4)
+	xname=$(state_get "$mac" 5)
+	[ -n "$since" ] || since="$ts"
+	dur=$((ts - since))
+	[ "$dur" -ge 0 ] 2>/dev/null || dur=0
+
+	name=$(device_name "$mac" "$xname")
+	hm=$(human_dur "$dur")
+	rt=$(reason_text "$reason")
+	pingcap=$(probe_get "$mac" 3)
+	[ -n "$pingcap" ] || pingcap=0
+
+	state_del "$mac"
+	pend_del "$mac"
+	probe_del "$mac"
+	tomb_add "$mac" "$now" "$reason" "$ip" "$xname" "$pingcap"
+
+	qm=$(cfg quiet_minutes)
+	[ -n "$qm" ] || qm=0
+
+	# 同别名另一条 MAC 还在线（换链路，人没走）→ 不推，但仍记日志
+	if [ -n "$(alias_siblings_online "$mac" "$name")" ]; then
+		log "设备下线（${rt}，换链路不推）：${name} ${mac} 在线 ${hm}"
+		return 0
+	fi
+
+	if [ "$(cfg notify_offline)" = "1" ] && [ "$dur" -ge $((qm * 60)) ]; then
+		# 推送由调用方（sweep_pending_locked）批量决定，这里只返回行内容
+		printf '%s\t%s\t%s\t%s\n' "$name" "$hm" "${ip:--}" "$reason"
+	fi
+
+	log "设备下线（${rt}）：${name} ${mac} 在线 ${hm}"
+}
+
+sweep_pending_locked() {
+	[ -f "$PEND" ] || return 0
+	local m row name hm ip reason all_rows="" all_seen=""
+
+	for m in $(awk -F'\t' '{ print $1 }' "$PEND" 2>/dev/null); do
+		[ -n "$m" ] || continue
+		row=$(commit_pending_locked "$m")
+		[ -n "$row" ] || continue
+		name=$(echo "$row" | cut -f1)
+		# 同备注别名只推一条（同一物理设备多 MAC 合并成一条下线）
+		if echo " $all_seen " | grep -qF " $name "; then
+			continue
+		fi
+		all_seen="$all_seen $name"
+		hm=$(echo "$row" | cut -f2)
+		ip=$(echo "$row" | cut -f3)
+		reason=$(echo "$row" | cut -f4)
+		all_rows="${all_rows}$(row_offline "$name" "$hm" "$ip" "$reason")"
+	done
+
+	if [ -n "$all_rows" ]; then
+		if [ "$(cfg notify_offline)" = "1" ]; then
+			n_now=$(trim_num "$(wc -l < "$STATE")")
+			notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
+				"$(msg_offline "$n_now" "$all_rows" "")"
+		fi
+	fi
+}
+
+# ── 小米路由接口 ──────────────────────────────────────
+
+mi_login_one() {
+	local gw="$1" user="$2" pass="$3" url resp token
+
+	for url in \
+		"http://$gw/cgi-bin/luci/api/xqsystem/login" \
+		"http://$gw/cgi-bin/luci/;stok=/api/xqsystem/login" ; do
+
+		resp=$(curl -s -m 6 "$url" \
+			--data-urlencode "username=$user" \
+			--data-urlencode "password=$pass" 2>/dev/null)
+
+		token=$(echo "$resp" | jq -r '.token // empty' 2>/dev/null)
+		if [ -n "$token" ] && [ "$token" != "null" ]; then
+			echo "$token"
+			return 0
+		fi
+	done
+
+	return 1
+}
+
+# 小米路由后台只填密码即可：用户名默认 admin。
+# 依次尝试 配置里的用户名 → admin → 小米账号（手机号），任一成功即用。
+mi_login() {
+	local gw="$1" pass="$3" u t
+
+	for u in "$2" admin "$(cfg mi_account)"; do
+		[ -n "$u" ] || continue
+		t=$(mi_login_one "$gw" "$u" "$pass")
+		if [ -n "$t" ]; then
+			echo "$t"
+			return 0
+		fi
+	done
+
+	return 1
+}
+
+# 会话缓存：小米登录是多次迭代哈希，在低端路由上要几百毫秒。
+# 快速探活把周期压到 20 秒，必须复用 stok，否则每分钟光登录就要命。
+mi_stok() { # $1=gw $2=user $3=pass  → 打印 stok
+	local gw="$1" user="$2" pass="$3" t ts now
+
+	now=$(date +%s)
+
+	if [ -f "$STOK" ]; then
+		t=$(awk -F'\t' 'NR==1 { print $1 }' "$STOK" 2>/dev/null)
+		ts=$(awk -F'\t' 'NR==1 { print $2 }' "$STOK" 2>/dev/null)
+		case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+		# 10 分钟内直接复用；小米侧重启会失效，取列表失败时由 mi_stok_refresh 兜底重登
+		if [ -n "$t" ] && [ $((now - ts)) -lt 600 ]; then
+			echo "$t"
+			return 0
+		fi
+	fi
+
+	t=$(mi_login "$gw" "$user" "$pass")
+	if [ -n "$t" ]; then
+		printf '%s\t%s\n' "$t" "$now" > "$STOK"
+		echo "$t"
+		return 0
+	fi
+
+	return 1
+}
+
+mi_stok_clear() {
+	rm -f "$STOK" 2>/dev/null
+	return 0
+}
+
+# 设备连接类型：小米的 /api/xqsystem/device_list 带 type 字段（wifi / line）。
+# 5 分钟刷一次就够；拿不到就沿用旧表，页面最多显示空。
+mi_types() {
+	local gw="$1" stok="$2" body now ts
+	now=$(date +%s)
+	ts=$(cat "$RUNDIR/types.ts" 2>/dev/null)
+	case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+	[ $((now - ts)) -lt 300 ] && return 0
+	body=$(curl -s -m 8 "http://$gw/cgi-bin/luci/;stok=$stok/api/xqsystem/device_list" 2>/dev/null)
+	[ -n "$body" ] || return 0
+	echo "$body" | jq -r '(.list // [])[] | select((.mac // "") != "") | [(.mac|ascii_downcase), (.type // "")] | @tsv' > "$TYPES" 2>/dev/null
+	date +%s > "$RUNDIR/types.ts"
+}
+
+# 输出 "MAC<TAB>IP<TAB>名称<TAB>在线<TAB>信号"
+# 在线：1=明确在线 0=明确离线 -1=该固件没这个字段（当作未知，行为同 1.8）
+mi_devices() {
+	local gw="$1" stok="$2" path body out
+
+	mi_types "$gw" "$stok"
+	local online_fields rssi_fields
+
+	for path in "/api/misystem/devicelist" "/api/xqsystem/device_list" ; do
+		body=$(curl -s -m 8 "http://$gw/cgi-bin/luci/;stok=$stok$path" 2>/dev/null)
+		[ -n "$body" ] || continue
+
+		# 各固件字段名不一样，按候选顺序逐个试，取第一个不是 null 的
+		out=$(echo "$body" | jq -r '
+			def pick($o; $ks):
+				reduce ($ks[]) as $k (null;
+					if . != null then .
+					elif ($o[$k] // null) != null then $o[$k]
+					else . end);
+			def toflag:
+				if . == null then -1
+				elif type == "boolean" then (if . then 1 else 0 end)
+				elif type == "number" then (if . != 0 then 1 else 0 end)
+				elif type == "string" then
+					(ascii_downcase) as $s |
+					if ($s == "1" or $s == "true" or $s == "online" or $s == "on") then 1
+					elif ($s == "0" or $s == "false" or $s == "offline" or $s == "off") then 0
+					else -1 end
+				else -1 end;
+			def torssi:
+				if . == null then ""
+				elif type == "number" then (. | floor | tostring)
+				elif type == "string" then
+					(gsub("[^0-9-]"; "")) as $v |
+					if $v == "" then "" else $v end
+				else "" end;
+			(.list // .dev_list // [])[] |
+			[
+				(.mac // ""),
+				(.ip as $ip |
+					(if ($ip | type) == "array"
+						then ($ip[0] | if type == "object" then (.ip // .addr // "-") else (. // "-") end)
+					 elif ($ip | type) == "object" then ($ip.ip // $ip.addr // "-")
+					 else ($ip // "-") end)),
+				(.name // .hostname // "-"),
+				(pick(. ; ["online","is_online","online_state","onnline","state"]) | toflag),
+				(pick(. ; ["rssi","signal","signalStrength","wifi_rssi","sta_rssi"]) | torssi)
+			] | @tsv' 2>/dev/null)
+
+		if [ -n "$out" ]; then
+			echo "$out"
+			return 0
+		fi
+	done
+
+	return 1
+}
+
+# ── 推送（钉钉 markdown + Bark）── $1=标题 $2=正文 ────
+
+notify() {
+	local title="$1" body="$2" hook secret ts url sep sign kw payload resp burl
+
+	if [ "$(cfg notify_dingtalk)" = "1" ]; then
+		hook=$(cfg dd_webhook)
+		secret=$(cfg dd_secret)
+		kw=$(cfg dd_keyword)
+
+		if [ -n "$hook" ]; then
+			case "$hook" in
+				*"?"*) sep="&" ;;
+				*) sep="?" ;;
+			esac
+			url="$hook"
+
+			# 钉钉加签：HMAC-SHA256(timestamp + "\n" + secret) → base64 → urlencode
+			if [ -n "$secret" ] && command -v openssl >/dev/null 2>&1; then
+				ts=$(($(date +%s) * 1000))
+				sign=$(printf "%s\n%s" "$ts" "$secret" | openssl dgst -sha256 -hmac "$secret" -binary | openssl base64 -A)
+				sign=$(echo "$sign" | sed 's/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
+				url="${url}${sep}timestamp=${ts}&sign=${sign}"
+			elif [ -n "$kw" ]; then
+				title="$kw $title"
+			fi
+
+			# 钉钉 markdown：标题 + 正文 + 落款；标题带 <font color> 上色
+			# （通知栏里的 title 字段不能带标签，要剥掉）
+			payload=$(jq -nc --arg t "$(echo "$title" | sed 's/<font color=[^>]*>//g; s|</font>||g')" --arg x "$title" --arg c "$body" --arg f "> HWRT 旁路监控 · $(date '+%m-%d %H:%M')" \
+				'{msgtype:"markdown",markdown:{title:$t,text:("### "+$x+"\n\n"+$c+"\n\n"+$f)},at:{isAtAll:false}}')
+
+			resp=$(curl -s -m 12 -H "Content-Type: application/json" -d "$payload" "$url" 2>/dev/null)
+			log "钉钉推送 [$(echo "$resp" | jq -r '.errmsg // "无返回"' 2>/dev/null)] $title"
+		fi
+	fi
+
+	if [ "$(cfg notify_bark)" = "1" ]; then
+		burl=$(cfg bark_url)
+		if [ -n "$burl" ]; then
+			curl -s -m 12 -d "title=$title" --data-urlencode "body=$body" "$burl" >/dev/null 2>&1 &&
+				log "Bark 推送完成 $title"
+		fi
+	fi
+}
+
+# ── 单次检测：上下线 + 在线时长 ────────────────────────
+
+cmd_check() {
+	local rc
+
+	[ "$(cfg enabled)" = "1" ] || return 0
+
+	lock_acquire
+	sweep_pending_locked
+
+	_do_check
+	rc=$?
+
+	lock_release
+	return $rc
+}
+
+_do_check() {
+	local gw user pass stok list now cur newstate
+	local m ip xname name since last dur hm qm ts
+	local online_msg offline_msg
+
+	gw=$(cfg gw_ip)
+	user=$(cfg mi_user)
+	pass=$(cfg mi_password)
+	[ -n "$gw" ] || { log "未配置小米网关 IP"; return 1; }
+	[ -n "$pass" ] || { log "未配置小米后台密码"; return 1; }
+
+	stok=$(mi_stok "$gw" "$user" "$pass")
+	if [ -z "$stok" ]; then
+		log "小米路由登录失败，请检查 $gw 后台密码"
+		trim_log
+		return 1
+	fi
+
+	list=$(mi_devices "$gw" "$stok")
+	# 缓存里的 stok 可能被小米侧重启/踢掉：清掉重登一次再试
+	if [ -z "$list" ]; then
+		mi_stok_clear
+		stok=$(mi_stok "$gw" "$user" "$pass")
+		[ -n "$stok" ] && list=$(mi_devices "$gw" "$stok")
+	fi
+	if [ -z "$list" ]; then
+		log "获取设备列表失败（登录成功但接口无数据）"
+		trim_log
+		return 1
+	fi
+
+	now=$(date +%s)
+	cur="$RUNDIR/cur.tsv"
+	# devicelist 的 4/5 列是「在线字段」「信号」，见 mi_devices
+	# 在线字段安全阀：整份列表里一台明确在线的都没有 → 该固件字段语义不可信，本轮整体当未知
+	local flag1
+	flag1=$(echo "$list" | awk -F'\t' '$4 == 1 { n++ } END { print n + 0 }')
+	[ "${flag1:-0}" -gt 0 ] 2>/dev/null || flag1=0
+
+	echo "$list" | awk -F'\t' -v uf="$([ "$flag1" -gt 0 ] && echo 1 || echo 0)" 'BEGIN{OFS="\t"} {
+		m = tolower($1)
+		if (m == "" || m == "-") next
+		# T0：列表明确说它离线，就不算在线（不再要求整行消失）
+		if (uf == 1 && $4 == 0) next
+		rs = $5
+		if (rs !~ /^-?[0-9]+$/) rs = ""
+		print m, $2, $3, rs
+	}' > "$cur"
+
+	# probe.tsv / pres 里的过期项清掉，别让 /tmp 长草
+	[ -f "$PROBE" ] && [ "$(wc -l < "$PROBE")" -gt 200 ] && : > "$PROBE"
+
+	# 首次运行：只建基线，不推送
+	if [ ! -f "$STATE" ]; then
+		awk -v t="$now" 'BEGIN{OFS="\t"} { print $1, t, t, $2, $3, $4 }' "$cur" > "$STATE"
+		date +%s > "$RUNDIR/last_check"
+		log "首次运行：已记录 $(wc -l < "$STATE") 台在线设备作为基线（本轮不推送，之后的上线/下线才提醒）"
+		trim_log
+		return 0
+	fi
+
+	newstate="$RUNDIR/new.tsv"
+	: > "$newstate"
+	online_msg=""
+
+	# 遍历当前在线设备：新出现=上线
+	while IFS="$TAB" read -r m ip xname rssi; do
+		[ -n "$m" ] || continue
+		name=$(device_name "$m" "$xname")
+
+		# 刚判死、小米列表还挂着这一行（它自己不肯承认人走了）：不能当成新上线。
+		# 要有「真回来」的正证据才放行：
+		#   判死时能 ping 通 → 必须现在 ping 得通
+		#   判死时从没通过 ping（防火墙挡 ICMP）→ 只能看信号，信号回来了才算
+		# 两条都不满足就保持离线，等墓碑过期（10 分钟）自然重来，最多晚推一条上线，
+		# 绝不会出现「下线 → 又上线 → 又下线」来回刷屏。
+		tv=$(tomb_fresh "$m")
+		if [ -n "$tv" ]; then
+			if [ "$tv" = "1" ]; then
+				case "$ip" in ''|'-'|0.0.0.0) continue ;; esac
+				if ping -c 1 -W 1 "$ip" >/dev/null 2>&1; then
+					tomb_del "$m"
+					log "设备回来了：${name} ${m} ${ip}（此前判过下线，现已恢复响应）"
+				else
+					# 仍无响应：保持离线，本轮不把它写回在线表
+					continue
+				fi
+			else
+				case "$rssi" in
+					''|'-'|0|0.0) continue ;;   # 信号也没有 → 还没回来
+					*) tomb_del "$m"; log "设备回来了：${name} ${m} ${ip}（信号恢复）" ;;
+				esac
+			fi
+		fi
+
+		pend_del "$m"            # 对账时还看得到它，说明挂起的下线必须撤销
+		probe_mark_ok "$m" "$rssi"
+		if grep -q "^$m$TAB" "$STATE" 2>/dev/null; then
+			since=$(awk -F'\t' -v k="$m" '$1==k { print $2; exit }' "$STATE")
+			[ -n "$since" ] || since="$now"
+			printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$since" "$now" "$ip" "$xname" "$rssi" >> "$newstate"
+		else
+			printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$now" "$now" "$ip" "$xname" "$rssi" >> "$newstate"
+			if [ "$(cfg notify_online)" = "1" ]; then
+				online_msg="${online_msg}$(row_online "$name" "$ip" "$m")"
+			fi
+			log "设备上线：${name} ${m} ${ip}"
+		fi
+	done < "$cur"
+
+	# 遍历上一轮设备：本轮不在=下线，算在线时长
+	offline_msg=""
+	qm=$(cfg quiet_minutes)
+	[ -n "$qm" ] || qm=0
+
+	while IFS="$TAB" read -r m since last ip xname rssi; do
+		[ -n "$m" ] || continue
+		grep -q "^$m$TAB" "$cur" 2>/dev/null && continue
+
+		# 事件路径刚报了断开、还在宽限期内：这里不许抢判下线，原样保留状态，
+		# 让宽限到点的 event_commit 去判（期间回连就自动撤销）。
+		# 以前对账不看挂起，一次十几秒的掉线会被推成「下线 + 上线」两条。
+		ts=$(pend_ts "$m")
+		if [ -n "$ts" ] && [ $((now - ts)) -lt "$(pend_grace "$(pend_reason "$m")")" ]; then
+			printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$since" "$last" "$ip" "$xname" "$rssi" >> "$newstate"
+			continue
+		fi
+
+		dur=$((last - since))
+		[ "$dur" -ge 0 ] 2>/dev/null || dur=0
+		name=$(device_name "$m" "$xname")
+		hm=$(human_dur "$dur")
+		if [ "$(cfg notify_offline)" = "1" ] && [ "$dur" -ge $((qm * 60)) ]; then
+			offline_msg="${offline_msg}$(row_offline "$name" "$hm" "$ip" GONE)"
+		fi
+		log "设备下线：${name} ${m} 在线 ${hm}"
+		probe_del "$m"
+	done < "$STATE"
+
+	mv "$newstate" "$STATE"
+
+	# 记下这一轮检测的时间，页面据此判断“这份数据是不是最新的”
+	date +%s > "$RUNDIR/last_check"
+
+	if [ -n "$online_msg" ]; then
+		local n_now
+		n_now=$(trim_num "$(wc -l < "$STATE")")
+		notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
+			"$(msg_online "$n_now" "$online_msg" "")"
+	fi
+
+	if [ -n "$offline_msg" ]; then
+		local n_now2
+		n_now2=$(trim_num "$(wc -l < "$STATE")")
+		notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
+			"$(msg_offline "$n_now2" "$offline_msg" "")"
+	fi
+
+	maybe_digest
+	trim_log
+	return 0
+}
+
+# ── 每日在线时长汇总 ─────────────────────────────────
+
+cmd_digest() {
+	local now n m since last ip xname dur name dd dr body head rt_msg
+
+	now=$(date +%s)
+	n=0
+	dd=$(cfg digest_devices); [ -n "$dd" ] || dd=1
+	dr=$(cfg digest_router); [ -n "$dr" ] || dr=1
+	body=""
+	rt_msg=""
+
+	if [ "$dd" = "1" ] && [ -f "$STATE" ]; then
+		while IFS="$TAB" read -r m since last ip xname; do
+			[ -n "$m" ] || continue
+			n=$((n + 1))
+			dur=$((now - since))
+			[ "$dur" -ge 0 ] 2>/dev/null || dur=0
+			name=$(device_name "$m" "$xname")
+			if [ "$(use_table)" = "1" ]; then
+				body="${body}$(printf '| %s | %s | %s |\n' "$(cize "$(color_of font_ok '#92D050')" "**$name**")" "$(human_dur "$dur")" "${ip:--}")"
+			else
+				body="${body}$(printf '> %s\n> 已在线：**%s**\n> IP：%s\n\n' "$(cize "$(color_of font_ok '#92D050')" "**$name**")" "$(human_dur "$dur")" "${ip:--}")"
+			fi
+		done < "$STATE"
+	fi
+
+	if [ "$dr" = "1" ]; then
+		rt_msg=$(cmd_sys 2>/dev/null | awk -F= '
+			$1=="cpu_usage" { printf "CPU 使用率：%s\n", $2 }
+			$1=="load"      { printf "CPU 负载：%s\n", $2 }
+			$1=="mem"       { printf "内存占用：%s\n", $2 }
+			$1=="mem_total" { printf "内存总量：%s\n", $2 }
+			$1=="temp"      { printf "温度：%s\n", $2 }
+			$1=="uptime"    { printf "运行时长：%s\n", $2 }
+			$1=="online"    { printf "在线设备：%s 台\n", $2 }')
+	fi
+
+	if [ -z "$body" ] && [ -z "$rt_msg" ]; then
+		log "汇总：没有可汇总的内容"
+		return 0
+	fi
+
+	head="> $(date '+%m-%d %H:%M') · 设备 ${n} 台\n\n"
+	[ -n "$body" ] && body="**在线设备**（${n} 台）\n\n${body}\n"
+	[ -n "$rt_msg" ] && rt_msg="$(printf '%s\n' "$rt_msg" | sed 's/^/> /')"
+
+	notify "$(cize "$(color_of font_title '#6A65FF')" "每日汇总 · $(date '+%m-%d %H:%M')")" \
+		"$(printf '%s%s%s' "$head" "$body" "$rt_msg")"
+	log "已推送每日汇总（设备 ${n} 台）"
+}
+
+maybe_digest() {
+	local dh dm hh mm td
+
+	[ "$(cfg digest_enable)" = "1" ] || return 0
+
+	dh=$(cfg digest_hour)
+	[ -n "$dh" ] || dh=21
+	dm=$(cfg digest_minute)
+	[ -n "$dm" ] || dm=0
+	hh=$(date '+%H')
+	hh=$((hh + 0))
+	mm=$(date '+%M')
+	mm=$((mm + 0))
+	[ "$hh" -lt "$dh" ] && return 0
+	[ "$hh" -eq "$dh" ] && [ "$mm" -lt "$dm" ] && return 0
+
+	td=$(date '+%F')
+	[ -f "$DIGEST_MARK" ] && [ "$(cat "$DIGEST_MARK")" = "$td" ] && return 0
+	echo "$td" > "$DIGEST_MARK"
+
+	cmd_digest
+}
+
+# ── 小米路由事件（iwevent 钩子回调）──────────────────
+# 小米路由在 /etc/iwevent.d 的钩子里把 $STA/$ACTION 推过来，这里负责状态与推送。
+# ASSOC 与 AUTHORIZE 是同一台设备入网的两条事件（authorize=1 时连发），按 MAC 去重。
+
+# 事件触发时 IP 可能还没到（ASSOC 比设备列表更新快），试试从小米列表补一下
+# 如果最后还是没有就算了，先记为 ? 也不影响在线/离线判定
+try_mi_ip() { # $1=mac $2=default_ip $3=gw $4=user $5=pass
+	local mac="$1" defip="${2:--}" gw="$3" user="$4" pass="$5" ip
+	[ -n "$gw" ] && [ -n "$user" ] && [ -n "$pass" ] || { echo "$defip"; return 0; }
+	for i in 1 2 3; do
+		ip=$(mi_devices "$gw" "$(mi_stok "$gw" "$user" "$pass")" 2>/dev/null | awk -F'\t' -v m="$(echo "$mac" | tr 'A-Z' 'a-z')" '$1==m { print $2; exit }')
+		if [ -n "$ip" ] && [ "$ip" != "-" ]; then echo "$ip"; return 0; fi
+		sleep 1
+	done
+	echo "$defip"
+}
+
+
+cmd_event() {
+	local mac action ip xname iface ev now grace ts name n_now
+
+	mac=$(echo "${1:-}" | tr 'A-Z' 'a-z')
+	action=$(echo "${2:-}" | tr 'a-z' 'A-Z')
+	ip="${3:-}"
+	xname="${4:-}"
+	iface="${5:-}"
+	ev="${6:-}"
+
+	case "$mac" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+		*) log "事件 MAC 非法，已忽略：${1:-空}"; return 0 ;;
+	esac
+
+	[ "$(cfg event_enable)" = "0" ] && return 0
+	[ "$(cfg enabled)" = "1" ] || return 0
+
+	grace=$(event_grace)
+
+	lock_acquire
+	[ -f "$STATE" ] || : > "$STATE"
+	now=$(date +%s)
+
+	# 回连事件必须先撤销挂起，再扫挂起表。
+	# 反过来的话，宽限设成 0 秒时这一拍会先把「下线」推出去，
+	# 紧接着又因为 ASSOC 推一条「上线」，白刷两条。
+	if [ "$action" = "ASSOC" ] || [ "$action" = "AUTHORIZE" ]; then
+		ts=$(pend_ts "$mac")
+		if [ -n "$ts" ]; then
+			local why
+			why=$(pend_reason "$mac")
+			pend_del "$mac"
+			probe_set "$mac" 0 1 "$now" 0 ok ""
+			printf '%s\t%s\t%s\t%s\n' "$now" "$mac" "$action" "$iface" > "$RUNDIR/last_event"
+			log "事件：${mac} 在宽限内回连（原判 $(reason_text "$why")），按未掉线处理（${iface:-?}）"
+			lock_release
+			return 0
+		fi
+	fi
+
+	sweep_pending_locked
+
+	# 页面靠这个显示「数据来源：事件（时间）」
+	printf '%s\t%s\t%s\t%s\n' "$now" "$mac" "$action" "$iface" > "$RUNDIR/last_event"
+
+	case "$action" in
+		ASSOC|AUTHORIZE)
+			# 已经在表里（多是 ASSOC 之后紧跟的 AUTHORIZE）：只刷新时间，不重复推
+			if state_has "$mac"; then
+				state_upsert "$mac" "$(state_get "$mac" 2)" "$now" "$ip" "$xname"
+				lock_release
+				return 0
+			fi
+
+			if [ -z "$ip" ] || [ "$ip" = "-" ]; then
+				ip=$(try_mi_ip "$mac" "" "$(cfg gw_ip)" "$(cfg mi_user)" "$(cfg mi_password)")
+			fi
+			state_upsert "$mac" "$now" "$now" "$ip" "$xname"
+			# 它可能还挂在墓碑里（之前判过下线）：事件已经证明回来了，立刻清掉，
+			# 否则探活下一拍会再判一次「恢复在线」，同一台设备推两条上线
+			tomb_del "$mac"
+			name=$(device_name "$mac" "$xname")
+
+			tv=$(grep -F "$mac$TAB" "$TYPES" 2>/dev/null | cut -f2)
+						# 同别名另一条 MAC 已在线（换链路回来）→ 不重复推上线
+			if [ -n "$(alias_siblings_online "$mac" "$name")" ]; then
+				log "设备换链路：${name} ${mac} 上线，同设备其它 MAC 已在线，不重复推"
+			elif [ "$(cfg notify_online)" = "1" ]; then
+				n_now=$(trim_num "$(wc -l < "$STATE")")
+				notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
+					"$(msg_online "$n_now" "$(row_online "$name" "$ip" "$mac")" " · 事件实时")"
+			fi
+
+			log "设备上线（事件）：${name} ${mac} ${ip:-?}${iface:+ }${iface}"
+			;;
+
+		DISASSOC)
+			if state_has "$mac"; then
+				tv=$(grep -F "$mac$TAB" "$TYPES" 2>/dev/null | cut -f2)
+				if [ "$tv" = "line" ]; then
+					local reason="DISASSOC"
+					ts=$(date +%s)
+					since=$(state_get "$mac" 2)
+					ip=$(state_get "$mac" 4)
+					xname=$(state_get "$mac" 5)
+					name=$(device_name "$mac" "$xname")
+					dur=$((ts - since))
+					[ "$dur" -ge 0 ] 2>/dev/null || dur=0
+					state_del "$mac"
+					probe_del "$mac"
+					tomb_add "$mac" "$ts" "DISASSOC" "$ip" "$xname" "0"
+					if [ "$(cfg notify_offline)" = "1" ]; then
+						n_now=$(trim_num "$(wc -l < "$STATE")")
+						notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
+							"$(msg_offline "$n_now" "$(row_offline "$name" "$(human_dur "$dur")" "$ip" "DISASSOC")" "")"
+					fi
+					log "设备下线（有线，事件实时）：${name} ${mac}${iface:+ }${iface}"
+				else
+					pend_set "$mac" "$now" "$(state_get "$mac" 4)" "$(state_get "$mac" 5)" DISASSOC
+					log "事件：${mac} 断开（${ev:--}），${grace} 秒内回连则不报下线"
+				fi
+				# 宽限期到了还没回来才真正判下线；后台跑，绝不阻塞 iwevent
+				( sleep "$grace"; /usr/bin/mi-device-monitor event_commit "$mac" ) >/dev/null 2>&1 &
+			else
+				log "事件：${mac} 断开，但不在在线表内，忽略（${ev:-}）"
+			fi
+			;;
+
+		# 被踢 / 被拉黑：这是「人已经不在网里」的直接证据，用较短的宽限
+		KICK|MIC_DIFF|BLACKLISTED|DEAUTH|DISALLOW)
+			if state_has "$mac"; then
+				pend_set "$mac" "$now" "$(state_get "$mac" 4)" "$(state_get "$mac" 5)" \
+					"$([ "$action" = "BLACKLISTED" ] && echo DISALLOW || echo KICK)"
+				log "事件：${mac} 被踢下线（${action}${ev:+ · $ev}），$(silent_grace) 秒内回连则不报下线"
+			else
+				log "事件：${mac} 被踢（${action}），但不在在线表内，忽略"
+			fi
+			;;
+
+		*)
+			;;
+	esac
+
+	lock_release
+	return 0
+}
+
+# 只处理一个 MAC 的挂起项（到点由上面的 sleeper 调用，也可手工跑）
+cmd_event_commit() {
+	local mac row name hm ip reason
+
+	mac=$(echo "${1:-}" | tr 'A-Z' 'a-z')
+	[ -n "$mac" ] || return 0
+
+	lock_acquire
+	row=$(commit_pending_locked "$mac")
+	if [ -n "$row" ] && [ "$(cfg notify_offline)" = "1" ]; then
+		name=$(echo "$row" | cut -f1)
+		hm=$(echo "$row" | cut -f2)
+		ip=$(echo "$row" | cut -f3)
+		reason=$(echo "$row" | cut -f4)
+		n_now=$(trim_num "$(wc -l < "$STATE")")
+		notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
+			"$(msg_offline "$n_now" "$(row_offline "$name" "$hm" "$ip" "$reason")" "")"
+	fi
+	lock_release
+	return 0
+}
+
+# ── 快速探活（1.9）──────────────────────────────────
+# 小米的「在线/离线」标签有十几分钟迟滞。但它自己的列表里每台设备都带信号值，
+# 而信号是实时的：人一走远信号立刻变 0，米家那个天线图标也就是这时候变灰的。
+# 所以这里不等它的在线结论，每 probe_sec 秒自己去看一眼信号 + ping 一次。
+#
+# 判死必须同时满足两条（缺一条都不行）：
+#   1) 小米列表里这台设备的信号没了（信号字段安全阀：整份列表都没信号值就不启用）
+#   2) 本机 ping 也不通
+# 单独「ping 不通」绝不判死 —— 手机深度休眠就是不回 ping，信号却还在，
+# 拿 ping 当唯一判据会把全屋手机关机当掉线（1.8 时代的老毛病）。
+#   列表里连续两拍整行都消失 → 判「未检测到」（小米自己都认为人走了）
+# 任何人应答 ping / 回到列表 / 收到 ASSOC，都立刻撤销挂起，不算掉线。
+
+# 小米侧上报的「还能 ping 通」名单（可选件：侧路由 ICMP 不通时才需要部署）
+arp_fresh() {
+	[ -f "$ARP_HB" ] || return 1
+	local hb
+	hb=$(cat "$ARP_HB" 2>/dev/null)
+	case "$hb" in ''|*[!0-9]*) return 1 ;; esac
+	# 心跳超过 3 分钟就当小米侧脚本挂了，绝不拿旧名单当证据
+	[ $(( $(date +%s) - hb )) -le "$(arp_win_sec)" ]
+}
+
+# 把小米侧 hostapd 上报的实时 RSSI 并进「信号」列（90 秒内有效，过期即视为没信号）
+merge_rssi() {
+	[ -s "$RSSI" ] || { cat; return 0; }
+	awk -F'\t' -v OFS='\t' -v R="$RSSI" -v now="$(date +%s)" -v W="$(probe_win_sec)" '
+		BEGIN {
+			while ((getline l < R) > 0) {
+				split(l, a, "\t")
+				if (a[1] != "" && a[3] ~ /^[0-9]+$/ && now - a[3] <= W) sig[a[1]] = a[2]
+			}
+			close(R)
+		}
+		{ m = tolower($1); if ((m in sig) && sig[m] + 0 != 0) $5 = sig[m]; print }
+	'
+}
+
+cmd_probe_tick() {
+	local gw user pass stok list now n i revived m name ip xname n_now rs
+
+	[ "$(cfg enabled)" = "1" ] || return 0
+	[ "$(probe_on)" = "1" ] || return 0
+	[ -f "$STATE" ] || return 0
+	command -v ping >/dev/null 2>&1 || return 0
+
+	gw=$(cfg gw_ip)
+	user=$(cfg mi_user)
+	pass=$(cfg mi_password)
+	[ -n "$gw" ] && [ -n "$pass" ] || return 0
+
+	stok=$(mi_stok "$gw" "$user" "$pass")
+	[ -n "$stok" ] || return 0
+	list=$(mi_devices "$gw" "$stok")
+	# 列表拿不到就一拍什么都不判：宁可慢，也不能把「API 挂了」当成「人走了」
+	[ -n "$list" ] || { mi_stok_clear; return 0; }
+
+	now=$(date +%s)
+
+	# 1) 列表里「算在线」的 MAC（T0：固件明确说离线的不算）
+	# 墓碑里的设备也不算在线：小米自己还挂着，我们这边已经判死了
+	local uf
+	tomb_prune
+	[ -f "$TOMB" ] || : > "$TOMB"
+	printf '%s\n' "$list" | merge_rssi > "$RUNDIR/raw.tsv"
+	uf=$(awk -F'\t' '$4 == 1 { n++ } END { print (n + 0 > 0) ? 1 : 0 }' "$RUNDIR/raw.tsv")
+	awk -F'\t' -v uf="$uf" -v TB="$TOMB" 'BEGIN{OFS="\t"}
+		FILENAME == TB { if ($1 != "") dead[$1] = 1; next }
+		{
+			m = tolower($1)
+			if (m == "") next
+			if (m in dead) next
+			if (uf == 1 && $4 == 0) next
+			rs = $5; if (rs !~ /^-?[0-9]+$/) rs = ""
+			print m, rs
+		}' "$TOMB" "$RUNDIR/raw.tsv" > "$RUNDIR/alive.tsv"
+
+	# 1.5) 实时 RSSI 证据：哪些设备这一拍真的在 hostapd 上报（90 秒内）。
+	# 小米列表里的 rssi 会滞留十几分钟，不能当「人还在」的证据；
+	# 但也不能把「列表给了个旧值」直接当人走 —— 所以只有在实时通道本身活着
+	# （至少一台在报）、且这台以前确实报过实时 rssi 时，才拿它判死。
+	awk -F'\t' -v now="$now" -v W="$(probe_win_sec)" '$3 ~ /^[0-9]+$/ && (now - $3) <= W && $1 != "" { print tolower($1) }' \
+		"$RSSI" 2>/dev/null | sort -u > "$RUNDIR/fresh.tsv" 2>/dev/null || : > "$RUNDIR/fresh.tsv"
+	[ -f "$RUNDIR/fresh.tsv" ] || : > "$RUNDIR/fresh.tsv"
+	cat "$RUNDIR/fresh.tsv" >> "$RUNDIR/fresh_ever.tsv" 2>/dev/null
+	sort -u "$RUNDIR/fresh_ever.tsv" > "$RUNDIR/fresh_ever.new" 2>/dev/null \
+		&& mv "$RUNDIR/fresh_ever.new" "$RUNDIR/fresh_ever.tsv"
+	[ -f "$RUNDIR/fresh_ever.tsv" ] || : > "$RUNDIR/fresh_ever.tsv"
+	[ -f "$TYPES" ] || : > "$TYPES"
+
+	local rs_live
+	rs_live=$(wc -l < "$RUNDIR/fresh.tsv" 2>/dev/null | tr -d ' ')
+	case "$rs_live" in ''|*[!0-9]*) rs_live=0 ;; esac
+
+	# 2) 并发 ping（结果写 pres.tsv，与对账互不干扰）
+	# 跳过名单里的设备不 ping；同时把名单存成文件，判定 awk 也要放过它们，
+	# 否则「没 ping 过」会被当成失败，反而把它们判死。
+	mkdir -p "$PRES" 2>/dev/null
+	: > "$RUNDIR/pres.tsv"
+	: > "$RUNDIR/skip.tsv"
+	n=0
+	while IFS="$TAB" read -r m since last ip xname rs; do
+		[ -n "$m" ] || continue
+		if probe_skip_has "$m"; then
+			printf '%s\n' "$m" >> "$RUNDIR/skip.tsv"
+			continue
+		fi
+		case "$ip" in ''|'-'|0.0.0.0) continue ;; esac
+		n=$((n + 1))
+		[ "$n" -le 24 ] || break
+		( ping -c 1 -W 1 "$ip" >/dev/null 2>&1 \
+			&& printf '%s\t1\n' "$m" || printf '%s\t0\n' "$m" ) >> "$RUNDIR/pres.tsv" &
+	done < "$STATE"
+	wait
+
+	# 3) 小米侧上报的活名单并进来（本机 ping 先到先得；用 FILENAME 判断，不然 pres.tsv 为空时会把整份名单吞掉）
+	# 注意必须写到另一个文件再换回来：直接 >> 自己会被 awk 边读边写，结果未定义
+	if arp_fresh && [ -s "$RUNDIR/pres_arp.tsv" ]; then
+		awk -F'\t' -v P="$RUNDIR/pres.tsv" 'BEGIN{OFS="\t"}
+			FILENAME == P { have[$1] = 1; print; next }
+			$1 != "" && !($1 in have) { print $1, $2 }' \
+			"$RUNDIR/pres.tsv" "$RUNDIR/pres_arp.tsv" > "$RUNDIR/pres.merged" 2>/dev/null \
+			&& mv "$RUNDIR/pres.merged" "$RUNDIR/pres.tsv"
+	fi
+
+	# 4) 墓碑里的设备：真回来了就复活（它已经不在 STATE 里，不会被上面的循环 ping 到）
+	tomb_prune
+	revived=""
+	if [ -s "$TOMB" ]; then
+		: > "$RUNDIR/pres_tomb.tsv"
+		i=0
+		while IFS="$TAB" read -r m ts why ip xname pc; do
+			[ -n "$m" ] || continue
+			if [ "$pc" = "1" ]; then
+				case "$ip" in ''|'-'|0.0.0.0) continue ;; esac
+				i=$((i + 1))
+				[ "$i" -le 8 ] || break
+				( ping -c 2 -W 1 "$ip" >/dev/null 2>&1 \
+					&& printf '%s\t1\n' "$m" || printf '%s\t0\n' "$m" ) >> "$RUNDIR/pres_tomb.tsv" &
+			else
+				# 从没通过 ping 的设备（旁路由二层隔离时全都是这种）：ping 靠不住，
+				# 改看信号 —— 小米还挂着这行但信号是 0，说明人没回来；
+				# 信号有值了才是真回来。固件压根不给信号的，交给对账去判（最多晚一个周期）。
+				rs=$(awk -F'\t' -v k="$m" '$1 == k { print $5; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
+				case "$rs" in
+					''|'-'|0|0.0) continue ;;
+					*) printf '%s\t1\n' "$m" >> "$RUNDIR/pres_tomb.tsv" ;;
+				esac
+			fi
+		done < "$TOMB"
+		wait
+		revived=$(awk -F'\t' '$2 == 1 { print $1 }' "$RUNDIR/pres_tomb.tsv" 2>/dev/null)
+		rm -f "$RUNDIR/pres_tomb.tsv" 2>/dev/null
+	fi
+
+	# 5) 一次 awk 出计划：S=新状态行 / A=撤销挂起 / D=判死 / U=探活记账
+	# （三个输入文件都必须存在，awk 打不开会直接报错退出）
+	[ -f "$RUNDIR/pres.tsv" ] || : > "$RUNDIR/pres.tsv"
+	[ -f "$PROBE" ] || : > "$PROBE"
+
+	# 信号字段安全阀：整份列表一台有信号值的都没有 → 这固件不给信号，
+	# 那就绝不许用「信号没了」当判据，否则全屋设备会被一起判死。
+	local rs_ok
+	rs_ok=$(awk -F'\t' '$5 ~ /^-?[0-9]+$/ && $5 + 0 != 0 { print 1; exit }' "$RUNDIR/raw.tsv")
+	[ -n "$rs_ok" ] || rs_ok=0
+
+	awk -F'\t' -v A="$RUNDIR/alive.tsv" -v P="$RUNDIR/pres.tsv" -v B="$PROBE" -v K="$RUNDIR/skip.tsv" \
+		-v RF="$RUNDIR/fresh.tsv" -v FE="$RUNDIR/fresh_ever.tsv" -v TY="$TYPES" -v RSLIVE="$rs_live" \
+		-v now="$now" -v FA="$(probe_fail)" -v RSOK="$rs_ok" 'BEGIN{OFS="\t"}
+		FILENAME == A { al[$1] = $2; next }
+		FILENAME == P { pg[$1] = $2 + 0; next }
+		FILENAME == B { f[$1] = $2 + 0; o[$1] = $3 + 0; t[$1] = $4 + 0; mi[$1] = $5 + 0; seen[$1] = $8 + 0; next }
+		FILENAME == K { skip[$1] = 1; next }
+		FILENAME == RF { rf[$1] = 1; next }
+		FILENAME == FE { fever[$1] = 1; next }
+		FILENAME == TY { if ($2 == "line") wired[$1] = 1; next }
+		{
+			m = $1
+			if (m == "") next
+			alive = (m in al)
+			pgok = (m in pg) ? pg[m] : -1
+			was = (m in o) ? o[m] : 0
+			fn = (m in f) ? f[m] : 0
+			miss = (m in mi) ? mi[m] : 0
+			ok_t = (m in t) ? t[m] : 0
+			saw = (m in seen) ? seen[m] : 0
+			last = $3
+			rs = alive ? al[m] : $6
+			# 信号还在 = 人一定还连着。手机深度休眠时 ping 不通，但信号不会消失，
+			# 所以「ping 不通」单独绝不能判死，必须再叠一条「信号也没了」。
+			# 还得这台设备以前真的报过信号（有线/IoT 报不出信号，不能当证据）。
+			rsv = (rs ~ /^-?[0-9]+$/ && rs + 0 != 0) ? 1 : 0
+			if (rsv == 1) saw = 1
+
+			# 实时信号证据：这一拍在 fresh 名单里 = hostapd 明确还在报它。
+			# 以前报过（fever）但现在不报了、且实时通道活着（RSLIVE=1）
+			# => 小米列表那个 rssi 只是旧缓存，人其实已经走了。
+			rf = (m in rf) ? 1 : 0
+			sig_gone = (rsv == 0) ? 1 : ((RSLIVE == 1 && rf == 0 && (m in fever)) ? 1 : 0)
+
+			verdict = ""
+			stt = "ok"
+
+			if (!alive) {
+				# 小米自己的列表里没有它：有线设备一拍即判，无线等两拍稳一下
+				miss = miss + 1
+				fn = 0
+				if ((m in wired) ? (miss >= 1) : (miss >= 2)) verdict = "GONE"
+				else stt = "wan"
+			} else {
+				miss = 0
+				if (pgok == 1) {
+					fn = 0; was = 1; ok_t = now; last = now
+				} else if (m in skip) {
+					# 用户点名不探活（休眠就断网的手机/手表）：只信列表
+					fn = 0; last = now
+				} else if (pgok == 0 && RSOK == 1 && saw == 1 && sig_gone == 1) {
+					# 无线的、信号没了、而且这一拍确实 ping 了且不通 → 「人走远了」。
+					# 必须是明确 ping 失败（pgok==0）；没 IP / 超出并发上限没 ping 的
+					# 一律不算，宁可慢一拍也不拿单条证据判死。
+					fn = fn + 1
+					if (fn >= FA) verdict = "SILENT"
+					else stt = "weak"
+				} else {
+					# 信号在（哪怕 ping 不通，就是休眠）；或它本来就报不出信号
+					fn = 0; last = now
+				}
+			}
+
+			print "S", m, $2, last, $4, $5, rs
+			if (verdict != "") print "D", m, verdict
+			else if (alive)      print "A", m
+			print "U", m, fn, was, ok_t, miss, stt, rs, saw
+		}' "$RUNDIR/alive.tsv" "$RUNDIR/pres.tsv" "$PROBE" "$RUNDIR/skip.tsv" \
+		   "$RUNDIR/fresh.tsv" "$RUNDIR/fresh_ever.tsv" "$TYPES" "$STATE" > "$RUNDIR/plan.tsv"
+
+	[ -s "$RUNDIR/plan.tsv" ] || return 0
+
+	lock_acquire
+
+	: > "$RUNDIR/new.tsv"
+	: > "$RUNDIR/probe.new"
+
+	while IFS="$TAB" read -r typ a b c d e ff g h; do
+		case "$typ" in
+			S) printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$a" "$b" "$c" "$d" "$e" "$ff" >> "$RUNDIR/new.tsv" ;;
+			A) pend_del "$a" ;;
+			U) printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$a" "$b" "$c" "$d" "$e" "$ff" "$g" "$h" >> "$RUNDIR/probe.new" ;;
+			D)
+				if [ -z "$(pend_ts "$a")" ]; then
+					pend_set "$a" "$now" "$(state_get "$a" 4)" "$(state_get "$a" 5)" "$b"
+					log "探活判定（$(reason_text "$b")）：$(device_name "$a" "$(state_get "$a" 5)") ${a}，$(pend_grace "$b") 秒后仍无回应才推送"
+				fi
+				;;
+		esac
+	done < "$RUNDIR/plan.tsv"
+
+	[ -s "$RUNDIR/new.tsv" ] && mv "$RUNDIR/new.tsv" "$STATE"
+	[ -s "$RUNDIR/probe.new" ] && mv "$RUNDIR/probe.new" "$PROBE"
+
+	# 墓碑里复活的设备：补回在线表（上线时间从现在算，它确实离开过一段）
+	for m in $revived; do
+		[ -n "$m" ] || continue
+		if state_has "$m"; then
+			tomb_del "$m"
+			continue
+		fi
+		ip=$(awk -F'\t' -v k="$m" '$1==k { print $4; exit }' "$TOMB" 2>/dev/null)
+		xname=$(awk -F'\t' -v k="$m" '$1==k { print $5; exit }' "$TOMB" 2>/dev/null)
+		# 信号顺手从这一拍的列表里补上，省得页面上先空一列等对账
+		rs=$(awk -F'\t' -v k="$m" '$1==k { print $5; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
+		name=$(device_name "$m" "$xname")
+		tomb_del "$m"
+		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$m" "$now" "$now" "${ip:--}" "${xname:-}" "${rs:-}" >> "$STATE"
+		probe_set "$m" 0 1 "$now" 0 ok "${rs:-}" 1
+		if [ "$(cfg notify_online)" = "1" ] && [ "$(cfg notify_offline)" = "1" ]; then
+			n_now=$(trim_num "$(wc -l < "$STATE")")
+			notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
+				"$(msg_online "$n_now" "$(row_online "$name" "$ip" "$m")" "")"
+		fi
+		log "设备恢复在线：${name} ${m} ${ip}（探活判定，无需等对账）"
+	done
+
+	# 列表里有、在线表里没有的新设备：立刻补进来并推上线。
+	# 有线设备没有 iwevent 事件，过去只能等每 10 分钟一次的对账，
+	# 现在提前到探活一拍（probe_sec 秒）内。Wi-Fi 一般事件先到，state_has 会去重。
+	local nm nip nxname nrs n_name
+	for nm in $(awk -F'\t' 'NR==FNR { st[$1]=1; next } { m=$1; if (m != "" && !(m in st)) print m }' \
+			"$STATE" "$RUNDIR/alive.tsv" 2>/dev/null); do
+		[ -n "$nm" ] || continue
+		state_has "$nm" && continue
+		[ -n "$(pend_ts "$nm")" ] && pend_del "$nm"
+		nip=$(awk -F'\t' -v k="$nm" 'tolower($1) == k { print $2; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
+		nxname=$(awk -F'\t' -v k="$nm" 'tolower($1) == k { print $3; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
+		nrs=$(awk -F'\t' -v k="$nm" 'tolower($1) == k { print $5; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
+		state_upsert "$nm" "$now" "$now" "$nip" "$nxname" "$nrs"
+		probe_set "$nm" 0 1 "$now" 0 ok "$nrs" 1
+		n_name=$(device_name "$nm" "$nxname")
+		if [ "$(cfg notify_online)" = "1" ]; then
+			n_now=$(trim_num "$(wc -l < "$STATE")")
+			notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
+				"$(msg_online "$n_now" "$(row_online "$n_name" "$nip" "$nm")" " · 列表检测")"
+		fi
+		log "设备上线（列表）：${n_name} ${nm} ${nip:-?}（探活一拍即报，不等对账）"
+	done
+
+	# 到点的挂起项由这里顺带提交（不再靠每个断开来一个后台 sleep）
+	sweep_pending_locked
+
+	lock_release
+	rm -f "$RUNDIR/plan.tsv" "$RUNDIR/probe.new" 2>/dev/null
+	return 0
+}
+
+# 小米侧上报「还能 ping 通」的名单（可选件：侧路由 ICMP 不通时才需要部署）
+# 这一路的用途只有一个：当侧路由 ping 不到客户端时，改由小米路由替我们 ping，
+# 结果喂进同一个 pres_arp.tsv，采样器不区分来源。
+cmd_alive() {
+	local csv="$1" n="$2" rcsv="$3" c="$4" ld="$5" mu="$6" mt="$7" tp="$8"
+
+	mkdir -p "$RUNDIR" 2>/dev/null
+
+	echo "${csv:-}" | tr ',' '\n' | tr 'A-Z' 'a-z' \
+		| grep -E '^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$' > "$ARP_OK" 2>/dev/null
+	date +%s > "$ARP_HB"
+	# 小米侧 hostapd 的实时 RSSI：mac~rssi,mac~rssi（老脚本不带这个参数就清空）
+	if [ -n "$rcsv" ]; then
+		printf '%s\n' "$rcsv" | tr ',' '\n' | tr 'A-Z' 'a-z' \
+			| awk -F'~' -v t="$(date +%s)" '
+				length($1) == 17 && $1 ~ /^[0-9a-f:]+$/ && $2 ~ /^-?[0-9]+$/ { print $1 "\t" $2 "\t" t }
+			' > "$RSSI" 2>/dev/null
+	else
+		: > "$RSSI" 2>/dev/null
+	fi
+
+	# 本轮报活的给 1；上一轮活、这一轮没报的给 0（只保留一次，不反复刷 0）
+	{
+		awk -F'\t' 'BEGIN{OFS="\t"} $1 != "" { print $1, 1 }' "$ARP_OK" 2>/dev/null
+		if [ -f "$RUNDIR/pres_arp.tsv" ]; then
+			awk -F'\t' -v A="$ARP_OK" 'BEGIN{OFS="\t"}
+				FILENAME == A { now[$1] = 1; next }
+				$1 != "" && !($1 in now) { print $1, 0 }' "$ARP_OK" "$RUNDIR/pres_arp.tsv" 2>/dev/null
+		fi
+	} | awk -F'\t' 'BEGIN{OFS="\t"} !seen[$1]++ { print }' > "$RUNDIR/pres_arp.new" 2>/dev/null
+
+	mv "$RUNDIR/pres_arp.new" "$RUNDIR/pres_arp.tsv" 2>/dev/null
+
+	if [ -n "$c$ld$mu$mt$tp" ]; then
+		printf 'cpu=%s\nload=%s\nmem=%s\nmt=%s\ntemp=%s\nts=%s\n' \
+			"$c" "$ld" "$mu" "$mt" "$tp" "$(date +%s)" > "$SYSNFO" 2>/dev/null
+	fi
+
+	log "小米侧探活上报：${n:-?} 台可 ping 通"
+	return 0
+}
+
+# ── 探活诊断（页面按钮 / 命令行）────────────────────
+cmd_probe() {
+	local gw user pass stok list mac ip nm on rs n
+
+	gw=$(cfg gw_ip)
+	[ -n "$gw" ] || gw=192.168.31.1
+	user=$(cfg mi_user)
+	pass=$(cfg mi_password)
+
+	echo "== 本机能力 =="
+	for c in ping curl jq iw hostapd_cli wl ip; do
+		if command -v "$c" >/dev/null 2>&1; then
+			echo "  $c=有"
+		else
+			echo "  $c=无"
+		fi
+	done
+	echo "  探活开关=$(probe_on) 周期=$(probe_sec)s 判死阈值=$(probe_fail)次 静默宽限=$(silent_grace)s"
+	if arp_fresh; then
+		echo "  小米侧上报=运行中（$(($(date +%s) - $(cat "$ARP_HB" 2>/dev/null) )) 秒前有心跳）"
+	else
+		echo "  小米侧上报=未部署或已停"
+	fi
+	if [ -s "$RSSI" ]; then
+		echo "  小米侧 RSSI=$(awk 'END{print NR}' "$RSSI" 2>/dev/null) 台（hostapd 实时值）"
+	fi
+
+	[ -n "$pass" ] || { echo; echo "未配置小米后台密码，无法继续探测"; return 1; }
+
+	stok=$(mi_stok "$gw" "$user" "$pass")
+	[ -n "$stok" ] || { echo; echo "登录小米路由失败（$gw）"; return 1; }
+
+	list=$(mi_devices "$gw" "$stok")
+	[ -n "$list" ] || { echo; echo "登录成功但取不到设备列表（接口可能改名）"; return 1; }
+	list=$(printf '%s\n' "$list" | merge_rssi)
+
+	echo
+	echo "== 设备列表字段（在线列 / 信号列）=="
+	printf '  %-18s %-16s %-4s %-6s %s\n' "MAC" "IP" "在线" "信号" "名称"
+	echo "$list" | awk -F'\t' '{
+		printf "  %-18s %-16s %-4s %-6s %s\n", $1, $2, $4, ($5 == "" ? "-" : $5), $3
+	}'
+
+	echo
+	echo "== 逐台 ping（判死只认这一列）=="
+	n=0
+	while IFS="$TAB" read -r mac ip nm on rs; do
+		[ -n "$mac" ] || continue
+		case "$ip" in ''|'-'|0.0.0.0) printf '  %-18s 无 IP，无法探活\n' "$mac"; continue ;; esac
+		probe_skip_has "$mac" && { printf '  %-18s %-16s 在跳过名单内\n' "$mac" "$ip"; continue; }
+		n=$((n + 1))
+		[ "$n" -le 12 ] || break
+		if ping -c 1 -W 1 "$ip" >/dev/null 2>&1; then
+			printf '  %-18s %-16s 通\n' "$mac" "$ip"
+		else
+			printf '  %-18s %-16s 不通\n' "$mac" "$ip"
+		fi
+	done <<EOF
+$list
+EOF
+
+	# 拿一台真实客户端在 devicelist 里的原始 JSON，字段名到底叫什么一看便知
+	mac=$(echo "$list" | awk -F'\t' -v g="$gw" '$2 != "-" { print $1; exit }')
+	echo
+	echo "== devicelist 原始片段（前 1500 字），用于核对 online/rssi 字段 =="
+	curl -s -m 6 "http://$gw/cgi-bin/luci/;stok=$stok/api/misystem/devicelist" 2>/dev/null \
+		| jq -c '(.list // .dev_list // [])[0]' 2>/dev/null | cut -c1-1500
+	return 0
+}
+
+# ── 守护循环（procd 托管）───────────────────────────
+# 双节拍：探活每 probe_sec 秒一拍（默认 20 秒），完整对账仍是 interval 分钟一次。
+
+cmd_loop() {
+	local iv ps last_rec now
+
+	iv=$(cfg interval)
+	[ -n "$iv" ] || iv=5
+	[ "$iv" -ge 1 ] 2>/dev/null || iv=5
+	last_rec=0
+
+	while true; do
+		now=$(date +%s)
+		if [ "$(probe_on)" = "1" ]; then
+			cmd_probe_tick
+			if [ $((now - last_rec)) -ge $((iv * 60)) ]; then
+				cmd_check
+				last_rec=$(date +%s)
+			fi
+			ps=$(probe_sec)
+			sleep "$ps"
+		else
+			cmd_check
+			last_rec=$(date +%s)
+			sleep $((iv * 60))
+		fi
+	done
+}
+
+# ── 打印当前设备（页面/调试）─────────────────────────
+
+cmd_devices() {
+	local gw user pass stok list now m since last ip xname rs dur
+
+	gw=$(cfg gw_ip)
+	user=$(cfg mi_user)
+	pass=$(cfg mi_password)
+
+	[ -n "$pass" ] || { echo "未配置小米后台密码"; return 1; }
+
+	stok=$(mi_stok "$gw" "$user" "$pass")
+	[ -n "$stok" ] || { echo "登录小米路由失败（$gw），请检查密码"; return 1; }
+
+	list=$(mi_devices "$gw" "$stok")
+	[ -n "$list" ] || { echo "登录成功但取不到设备列表，可能是固件接口变更"; return 1; }
+
+	printf '%-18s %-16s %s\n' "MAC" "IP" "小米名称"
+	echo "$list" | awk -F'\t' '{
+		printf "%-18s %-16s %s\n", $1, $2, $3
+	}'
+
+	if [ -f "$STATE" ]; then
+		echo
+		printf '%-18s %-16s %s\n' "MAC" "备注/名称" "在线时长"
+		now=$(date +%s)
+		while IFS="$TAB" read -r m since last ip xname rs; do
+			[ -n "$m" ] || continue
+			dur=$((now - since))
+			[ "$dur" -ge 0 ] 2>/dev/null || dur=0
+			printf '%-18s %-16s %s\n' "$m" "$(device_name "$m" "$xname")" "$(human_dur "$dur")"
+		done < "$STATE"
+	fi
+}
+
+# ── 小米路由自身状态（CPU / 内存 / 运行时长 / WAN）────
+
+cmd_sys() {
+	local gw user pass stok body
+
+	gw=$(cfg gw_ip)
+	[ -n "$gw" ] || gw=192.168.31.1
+	user=$(cfg mi_user)
+	pass=$(cfg mi_password)
+
+	[ -n "$pass" ] || { echo "err=未配置小米后台密码"; return 1; }
+
+	stok=$(mi_stok "$gw" "$user" "$pass")
+	[ -n "$stok" ] || { echo "err=登录小米路由失败，检查后台密码"; return 1; }
+
+	for path in "/api/misystem/status" "/api/xqsystem/status" ; do
+		body=$(curl -s -m 8 "http://$gw/cgi-bin/luci/;stok=$stok$path" 2>/dev/null)
+		[ -n "$body" ] || continue
+
+		echo "$body" | jq -r '
+			[
+				("mem=" + ((.mem.usage // empty) | tostring)),
+				("mem_total=" + ((.mem.total // empty) | tostring)),
+				("uptime=" + ((.wan.uptime // .upTime // .up_time // .uptime // empty) | tostring)),
+				("online=" + ((.count | if type == "object" then (.online // .all // empty) else . end) | tostring)),
+				("all=" + ((.count | if type == "object" then (.all // empty) else . end) | tostring)),
+				("model=" + ((.hardware.DisplayName // .hardware.platform // empty) | tostring)),
+				("firmware=" + ((.hardware.version // empty) | tostring))
+			] | .[]' 2>/dev/null | grep -v '=null' | awk -F= '
+				$1=="mem" && $2+0 > 0 && $2+0 <= 1 { printf "mem=%.0f%%\n", $2*100; next }
+				$1=="uptime" && $2+0 > 0 { printf "uptime=%d小时%d分\n", $2/3600, ($2%3600)/60; next }
+				{ print }'
+
+		# 真实 CPU/负载/内存/温度：小米侧脚本从 /proc、thermal 读，随 alive 上报（5 分钟内有效）
+		if [ -f "$SYSNFO" ]; then
+			awk -F= -v now="$(date +%s)" '
+				$1 == "ts" { ts = $2 }
+				{ v[$1] = $2 }
+				END {
+					if (ts == "" || (now - ts) > 300) exit
+					if (v["cpu"] != "") printf "cpu_usage=%s%%\n", v["cpu"]
+					if (v["load"] != "") printf "load=%s\n", v["load"]
+					if (v["mem"] != "") printf "mem=%s%%\n", v["mem"]
+					if (v["mt"] != "") printf "mem_total=%sMB\n", v["mt"]
+					if (v["temp"] != "") printf "temp=%s℃\n", v["temp"]
+					else printf "temp=固件未提供\n"
+				}' "$SYSNFO"
+		fi
+
+		# 补：路由器名称 / WAN 信息（都是固件里真实变动的值）
+		curl -s -m 6 "http://$gw/cgi-bin/luci/;stok=$stok/api/xqnetwork/wan_info" 2>/dev/null \
+			| jq -r '
+				(.info.details // .info // {}) as $d |
+				[
+					("wan_proto=" + (($d.wanType // $d.proto // "unknown") | tostring)),
+					("wan_gw=" + (($d.gateway // $d.ip // "-") | tostring)),
+					("wan_dns=" + (($d.dnsAddrs1 // $d.dns1 // $d["dnsAddrs1"] // "-") | tostring))
+				] | .[]' 2>/dev/null | grep -v -E '=""|=-$'
+		curl -s -m 6 "http://$gw/cgi-bin/luci/;stok=$stok/api/misystem/router_name" 2>/dev/null \
+			| jq -r '[(.name // empty), (.locale // empty)] | .[]' 2>/dev/null \
+			| awk 'NR==1{print "router_name="$0} NR==2{print "router_room="$0}'
+		echo "checked=$(date '+%H:%M:%S')"
+
+		return 0
+	done
+
+	echo "err=固件没返回状态接口"
+	return 1
+}
+
+cmd_test() {
+	local ok_c fail_c t
+
+	ok_c=$(color_of font_ok '#92D050')
+	fail_c=$(color_of font_fail '#FF6666')
+	t=$(cize "$(color_of font_title '#6A65FF')" "推送测试 · $(date '+%H:%M')")
+
+	if [ "$(use_table)" = "1" ]; then
+		notify "$t" "$(printf '> 收到这条说明通道已通 · 当前在线 **2** 台\n\n| 设备 | IP | MAC |\n| --- | --- | --- |\n| %s | 192.168.1.10 | AA:BB:CC:DD:EE:01 |\n| %s | 192.168.1.11 | AA:BB:CC:DD:EE:02 |\n\n| 设备 | 在线时长 | IP |\n| --- | --- | --- |\n| %s | 5小时33分 | 192.168.1.11 |\n' "$(cize "$ok_c" '**设备 A**')" "$(cize "$ok_c" '**设备 B**')" "$(cize "$fail_c" '**设备 B**')")"
+	else
+		notify "$t" "$(printf '> 收到这条说明通道已通 · 当前在线 **2** 台\n\n%s%s%s' "$(row_online '设备 A' '192.168.1.10' 'AA:BB:CC:DD:EE:01')" "$(row_online '设备 B' '192.168.1.11' 'AA:BB:CC:DD:EE:02')" "$(row_offline '设备 B' '5小时33分' '192.168.1.11')")"
+	fi
+
+	echo "已发送测试推送，请查看钉钉/Bark。"
+}
+
+case "$1" in
+	check)   cmd_check ;;
+	loop)    cmd_loop ;;
+	devices) cmd_devices ;;
+	sys)     cmd_sys ;;
+	digest)  cmd_digest ;;
+	test)    cmd_test ;;
+	probe)   cmd_probe ;;
+	probe_tick) cmd_probe_tick ;;
+	alive)   cmd_alive "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" ;;
+	event)        cmd_event "$2" "$3" "$4" "$5" "$6" "$7" ;;
+	event_commit) cmd_event_commit "$2" ;;
+	*)       echo "usage: $0 {check|loop|devices|sys|digest|test|probe|probe_tick|alive|event|event_commit}" ; exit 1 ;;
+esac

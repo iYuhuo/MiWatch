@@ -1,0 +1,11 @@
+{
+	"luci-app-mi-device-monitor": {
+		"description": "Grant UCI access for luci-app-mi-device-monitor",
+		"read": {
+			"uci": [ "mi-device-monitor" ]
+		},
+		"write": {
+			"uci": [ "mi-device-monitor" ]
+		}
+	}
+}

@@ -1,0 +1,23 @@
+#!/bin/sh
+# 安装后刷新 LuCI 菜单缓存与 rpcd 权限，使插件立刻出现在「服务」菜单
+
+# 1.8 → 1.9 升级：老配置里没有探活相关项，补一份默认值（幂等，已有值不动）
+add_def() {
+	[ -n "$(uci -q get mi-device-monitor.main.$1)" ] || \
+		uci -q set mi-device-monitor.main.$1="$2"
+}
+
+if uci -q show mi-device-monitor >/dev/null 2>&1; then
+	add_def probe_enable 1
+	add_def probe_sec 20
+	add_def probe_fail 3
+	add_def silent_grace 30
+	uci -q commit mi-device-monitor
+fi
+
+rm -f /tmp/luci-indexcache* 2>/dev/null
+rm -rf /tmp/luci-modulecache/* 2>/dev/null
+/etc/init.d/rpcd reload 2>/dev/null
+/etc/init.d/uhttpd restart 2>/dev/null
+
+exit 0
