@@ -108,6 +108,7 @@
 			<div class="mdm-grid">
 				<label class="mdm-field"><span>探活周期（秒）</span><input id="probe_sec" placeholder="20"></label>
 				<label class="mdm-field"><span>判死阈值（连续几拍）</span><input id="probe_fail" placeholder="3"></label>
+				<label class="mdm-field"><span>信号阈值（dBm，0=关）</span><input id="rssi_thresh" placeholder="-88"></label>
 				<label class="mdm-field"><span>静默宽限（秒）</span><input id="silent_grace" placeholder="30"></label>
 				<label class="mdm-field"><span>事件端口</span><input id="event_port" placeholder="5199"></label>
 				<label class="mdm-field"><span>事件密钥</span><input id="event_key" placeholder="留空保持不变"></label>
@@ -487,7 +488,7 @@
 		'dd_token', 'dd_keyword', 'dd_secret', 'ui_color',
 		'font_title', 'font_ok', 'font_fail', 'font_info',
 		'log_max_kb', 'log_keep_days',
-		'probe_sec', 'probe_fail', 'silent_grace',
+		'probe_sec', 'probe_fail', 'silent_grace', 'rssi_thresh',
 		'event_port', 'event_key', 'event_grace'];
 	var FLAGS = ['enabled', 'notify_online', 'notify_offline', 'digest_enable', 'digest_devices', 'digest_router',
 		'notify_dingtalk', 'table_format', 'log_enable', 'probe_enable', 'event_enable'];
@@ -507,6 +508,7 @@
 			if (!c.digest_minute) $('digest_minute').value = '0';
 			if (!c.probe_sec) $('probe_sec').value = '20';
 			if (!c.probe_fail) $('probe_fail').value = '3';
+			if (!c.rssi_thresh) $('rssi_thresh').value = '-88';
 			if (!c.silent_grace) $('silent_grace').value = '30';
 			if (!c.event_port) $('event_port').value = '5199';
 			if (!c.event_grace) $('event_grace').value = '60';
@@ -628,7 +630,9 @@
 			var _pf = parseInt(st.probe_fail, 10) || 3;
 			var _sg = parseInt(st.silent_grace, 10) || 30;
 			var _eta = Math.round((_ps * _pf + _sg) / 6) / 10;
-			kv('快速探活', st.probe_enable === '1' ? (_ps + ' 秒/拍 · 阈值 ' + _pf + ' · 约 ' + _eta + ' 分钟判死') : '关闭');
+			var _thr = parseInt(st.rssi_thresh, 10);
+			var _thrTxt = (_thr < 0) ? (' · 信号 ≤ ' + _thr + 'dBm 判弱') : '';
+			kv('快速探活', st.probe_enable === '1' ? (_ps + ' 秒/拍 · 阈值 ' + _pf + ' · 约 ' + _eta + ' 分钟判死' + _thrTxt) : '关闭');
 			kv('小米侧心跳', (st.probe_hb != null && parseInt(st.probe_hb, 10) >= 0) ? (parseInt(st.probe_hb, 10) + ' 秒前') : '未部署');
 			var _pm = st.probe_miss || [];
 			kv('本拍未通', _pm.length ? (_pm.length + ' 台：' + _pm.map(function(x) { return x.name || x.mac; }).join('、')) : '无');

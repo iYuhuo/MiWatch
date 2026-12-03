@@ -26,6 +26,10 @@ config main 'main'
 	option probe_sec '20'
 	option probe_fail '3'
 	option silent_grace '30'
+	# 信号阈值（dBm）：小米列表的 rssi 有十几分钟延迟，等它彻底变 0 才判死太晚。
+	# 弱于这个值 + ping 不通（连续 probe_fail 拍）就判「信号弱」下线。
+	# 0 = 关闭这条，退回「必须信号彻底消失」。
+	option rssi_thresh '-88'
 	# 跳过探活的 MAC（手机/手表等休眠就断网的设备可加在这里）：
 	# list probe_skip 'aa:bb:cc:dd:ee:ff'
 

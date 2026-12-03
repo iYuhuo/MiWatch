@@ -22,7 +22,7 @@ const OPTS = [
 	'font_title', 'font_ok', 'font_fail', 'font_info', 'table_format',
 	'log_enable', 'log_max_kb', 'log_keep_days',
 	'event_enable', 'event_port', 'event_key', 'event_grace',
-	'probe_enable', 'probe_sec', 'probe_fail', 'silent_grace'
+	'probe_enable', 'probe_sec', 'probe_fail', 'silent_grace', 'rssi_thresh'
 ];
 
 const FLAGS = [
@@ -50,7 +50,8 @@ const DEFAULTS = {
 	probe_enable: '1',
 	probe_sec: '20',
 	probe_fail: '3',
-	silent_grace: '30'
+	silent_grace: '30',
+	rssi_thresh: '-88'
 };
 
 function sq(s) {
@@ -728,6 +729,7 @@ let ACTS = {
 			probe_enable: p_on,
 			probe_sec: p_sec,
 			silent_grace: trim(cursor().get(CONF, "main", "silent_grace") ?? "30"),
+			rssi_thresh: trim(cursor().get(CONF, "main", "rssi_thresh") ?? "-88"),
 			probe_fail: p_fail,
 			pending: p_pend,
 			version: ver,

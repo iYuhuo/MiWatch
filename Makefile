@@ -4,8 +4,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-mi-device-monitor
-PKG_VERSION:=1.22
-PKG_RELEASE:=4
+PKG_VERSION:=1.23
+PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=luci-app-mi-device-monitor contributors
 

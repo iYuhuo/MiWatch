@@ -99,6 +99,17 @@ cfg_num() { # $1=项  $2=默认  $3=最小  $4=最大
 	echo "$v"
 }
 
+# 取一个整数配置项（允许负数，例如 RSSI 阈值 -88）并钳到 [最小, 最大]
+cfg_int() { # $1=项  $2=默认  $3=最小  $4=最大
+	local v="$2"
+	[ -n "$1" ] && v=$(cfg "$1")
+	[ -n "$v" ] || v="$2"
+	case "$v" in ''|*[!0-9-]*) v="$2" ;; esac
+	[ "$v" -ge "$3" ] 2>/dev/null || v="$3"
+	[ "$v" -le "$4" ] 2>/dev/null || v="$4"
+	echo "$v"
+}
+
 # 设备备注（配置里一行一条：list item 'aa:bb:cc=示例设备'）
 alias_of() {
 	[ -f "$CONFFILE" ] || return 0
@@ -182,6 +193,7 @@ row_offline() { # $1=名称 $2=时长 $3=IP $4=原因码（可选：GONE/SILENT/
 	case "${4:-}" in
 		GONE)   tag=" $(cize "$(color_of font_muted '#888888')" '未检测到')" ;;
 		SILENT) tag=" $(cize "$(color_of font_warn '#FFA500')" '无响应')" ;;
+		WEAK)   tag=" $(cize "$(color_of font_warn '#FFA500')" '信号弱')" ;;
 		KICK)   tag=" $(cize "$(color_of font_fail '#FF6666')" '被踢')" ;;
 		*)      tag='' ;;
 	esac
@@ -198,6 +210,7 @@ reason_text() {
 	case "${1:-}" in
 		GONE)     echo '未检测到' ;;
 		SILENT)   echo '无响应' ;;
+		WEAK)     echo '信号弱' ;;
 		KICK)     echo '被踢' ;;
 		DISALLOW) echo '被拒绝接入' ;;
 		*)        echo '断开' ;;
@@ -335,6 +348,19 @@ probe_on() {
 
 probe_sec() { cfg_num probe_sec 20 10 300 ; }
 probe_fail() { cfg_num probe_fail 3 2 20 ; }
+
+# 信号阈值（dBm）：小米列表里的 rssi 有十几分钟延迟，等它彻底变成 0 才判死太晚。
+# 所以改成「弱于阈值」就算信号证据不足，配合 ping 不通就能判死。
+# 0 = 关闭阈值判据（退回「必须信号彻底消失」的老行为）；其余钳到 -100..-20。
+rssi_thresh() {
+	local raw v
+	raw=$(cfg rssi_thresh)
+
+	[ "$raw" = "0" ] && { echo 0; return 0; }
+
+	v=$(cfg_int rssi_thresh -88 -100 -20)
+	echo "$v"
+}
 
 # 实时 rssi 的有效窗口：跟着探活周期放大，避免周期调大后两拍之间证据先过期。
 # 下限 90 秒（周期 <=60 秒时维持原行为），周期更大时按 1.5 倍走。
@@ -1382,7 +1408,7 @@ cmd_probe_tick() {
 
 	awk -F'\t' -v A="$RUNDIR/alive.tsv" -v P="$RUNDIR/pres.tsv" -v B="$PROBE" -v K="$RUNDIR/skip.tsv" \
 		-v RF="$RUNDIR/fresh.tsv" -v FE="$RUNDIR/fresh_ever.tsv" -v TY="$TYPES" -v RSLIVE="$rs_live" \
-		-v now="$now" -v FA="$(probe_fail)" -v RSOK="$rs_ok" 'BEGIN{OFS="\t"}
+		-v now="$now" -v FA="$(probe_fail)" -v RSOK="$rs_ok" -v THR="$(rssi_thresh)" 'BEGIN{OFS="\t"}
 		FILENAME == A { al[$1] = $2; next }
 		FILENAME == P { pg[$1] = $2 + 0; next }
 		FILENAME == B { f[$1] = $2 + 0; o[$1] = $3 + 0; t[$1] = $4 + 0; mi[$1] = $5 + 0; seen[$1] = $8 + 0; next }
@@ -1412,7 +1438,12 @@ cmd_probe_tick() {
 			# 以前报过（fever）但现在不报了、且实时通道活着（RSLIVE=1）
 			# => 小米列表那个 rssi 只是旧缓存，人其实已经走了。
 			rf = (m in rf) ? 1 : 0
-			sig_gone = (rsv == 0) ? 1 : ((RSLIVE == 1 && rf == 0 && (m in fever)) ? 1 : 0)
+
+			# 信号阈值：小米 rssi 有十几分钟延迟，等到它变成 0 往往人已经走远很久。
+			# 所以「信号弱于阈值」也当作信号失效的证据（THR=0 表示关闭这条）。
+			rss_weak = (rsv == 1 && THR < 0 && (rs + 0) <= THR) ? 1 : 0
+
+			sig_gone = (rsv == 0) ? 1 : (rss_weak ? 1 : ((RSLIVE == 1 && rf == 0 && (m in fever)) ? 1 : 0))
 
 			verdict = ""
 			stt = "ok"
@@ -1435,7 +1466,7 @@ cmd_probe_tick() {
 					# 必须是明确 ping 失败（pgok==0）；没 IP / 超出并发上限没 ping 的
 					# 一律不算，宁可慢一拍也不拿单条证据判死。
 					fn = fn + 1
-					if (fn >= FA) verdict = "SILENT"
+					if (fn >= FA) verdict = rss_weak ? "WEAK" : "SILENT"
 					else stt = "weak"
 				} else {
 					# 信号在（哪怕 ping 不通，就是休眠）；或它本来就报不出信号

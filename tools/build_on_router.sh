@@ -53,7 +53,7 @@ SIZE=$(du -sb rootfs 2>/dev/null | awk '{print $1}')
 
 cat > control/control <<EOF
 Package: luci-app-mi-device-monitor
-Version: 1.22-r4
+Version: 1.23-r1
 Depends: luci-base, curl, jq
 Section: luci
 Priority: optional
@@ -82,13 +82,13 @@ EOF
 chmod 755 control/postinst
 
 # ── 3) 组装 ───────────────────────────────────────────
-rm -f control.tar.gz data.tar.gz debian-binary mdm-1.22.ipk
+rm -f control.tar.gz data.tar.gz debian-binary mdm-1.23.ipk
 
 ( cd control && tar -czf ../control.tar.gz . )
 ( cd rootfs  && tar -czf ../data.tar.gz . )
 printf '2.0\n' > debian-binary
 
-tar -czf mdm-1.22.ipk debian-binary data.tar.gz control.tar.gz
+tar -czf mdm-1.23.ipk debian-binary data.tar.gz control.tar.gz
 
-ls -l mdm-1.22.ipk
+ls -l mdm-1.23.ipk
 echo BUILD_OK

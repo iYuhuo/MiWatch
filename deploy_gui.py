@@ -32,7 +32,7 @@ IPK_PATTERN = "luci-app-mi-device-monitor_"
 ACCENT = "#2a7de1"
 
 PARAM_KEYS = ["event_enable", "event_port", "event_key", "event_grace",
-              "probe_enable", "probe_sec", "probe_fail", "silent_grace"]
+              "probe_enable", "probe_sec", "probe_fail", "silent_grace", "rssi_thresh"]
 
 ASKPASS_SRC = (
     'public class AskPass {\n'
