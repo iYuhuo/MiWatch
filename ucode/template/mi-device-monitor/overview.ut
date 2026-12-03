@@ -630,6 +630,8 @@
 			var _eta = Math.round((_ps * _pf + _sg) / 6) / 10;
 			kv('快速探活', st.probe_enable === '1' ? (_ps + ' 秒/拍 · 阈值 ' + _pf + ' · 约 ' + _eta + ' 分钟判死') : '关闭');
 			kv('小米侧心跳', (st.probe_hb != null && parseInt(st.probe_hb, 10) >= 0) ? (parseInt(st.probe_hb, 10) + ' 秒前') : '未部署');
+			var _pm = st.probe_miss || [];
+			kv('本拍未通', _pm.length ? (_pm.length + ' 台：' + _pm.map(function(x) { return x.name || x.mac; }).join('、')) : '无');
 			kv('RSSI 实时值', (parseInt(st.rssi, 10) || 0) + ' 台');
 			if (r.ok === false) {
 				kv('小米路由', r.error || '读取失败');

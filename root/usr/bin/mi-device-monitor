@@ -1569,7 +1569,25 @@ cmd_alive() {
 			"$c" "$ld" "$mu" "$mt" "$tp" "$(date +%s)" > "$SYSNFO" 2>/dev/null
 	fi
 
-	log "小米侧探活上报：${n:-?} 台可 ping 通"
+	# 这一拍「在线表里有、但没 ping 通」的是谁 —— 心跳数字掉下去时能直接看到掉的是哪台，
+	# 不用再对着一个单纯的数量猜「少的那一台是谁」。
+	: > "$RUNDIR/probe_missing.tsv" 2>/dev/null
+	if [ -f "$STATE" ]; then
+		local m2 _rest2
+		while IFS="$TAB" read -r m2 _rest2; do
+			[ -n "$m2" ] || continue
+			# arp_ok 是「一行一个 MAC」，没有制表符，必须整行精确比较
+			grep -qxF "$m2" "$ARP_OK" 2>/dev/null && continue
+			printf '%s\t%s\n' "$m2" "$(device_name "$m2" "")" >> "$RUNDIR/probe_missing.tsv" 2>/dev/null
+		done < "$STATE"
+	fi
+
+	miss_txt=""
+	if [ -s "$RUNDIR/probe_missing.tsv" ]; then
+		miss_txt="（未通：$(awk -F'\t' '{printf "%s %s、", $2, $1}' "$RUNDIR/probe_missing.tsv" | sed 's/、$//')）"
+	fi
+
+	log "小米侧探活上报：${n:-?} 台可 ping 通${miss_txt}"
 	return 0
 }
 

@@ -692,6 +692,27 @@ let ACTS = {
 		let hb = to_num(trim(readfile(RUNDIR + "/arp_hb") ?? "0"));
 		let rc = to_num(trim(run("wc -l < " + RUNDIR + "/rssi.tsv 2>/dev/null")));
 
+		/* 这一拍「在线但没 ping 通」的设备：心跳数量掉下去时能立刻知道是谁 */
+		let pmiss = [];
+		let pmRaw = trim(readfile(RUNDIR + "/probe_missing.tsv") ?? "");
+
+		if (length(pmRaw) > 0) {
+			let pmLines = split(pmRaw, /\n/);
+
+			for (let pi = 0; pi < length(pmLines); pi++) {
+				let pl2 = trim(pmLines[pi]);
+
+				if (length(pl2) == 0) continue;
+
+				let pf = split(pl2, /\t/);
+
+				push(pmiss, {
+					mac: pf[0] ?? "",
+					name: (length(pf) > 1 && length(pf[1]) > 0) ? pf[1] : (pf[0] ?? "")
+				});
+			}
+		}
+
 		json_out({
 			enabled: enabled,
 			running: (length(pid) > 0),
@@ -711,7 +732,8 @@ let ACTS = {
 			pending: p_pend,
 			version: ver,
 			probe_hb: (hb > 0) ? (time() - hb) : -1,
-			rssi: rc
+			rssi: rc,
+			probe_miss: pmiss
 		});
 	}
 };
