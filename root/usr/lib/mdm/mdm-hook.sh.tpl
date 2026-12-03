@@ -11,6 +11,12 @@ case "$ACTION" in
 	*) exit 0 ;;
 esac
 
+# 终端地址为空/全零/广播时直接丢：驱动抖动或刚关联时 iwevent 的 $STA 会是空的，
+# 传上去会被当成一台「不存在的设备」推上线再推下线。
+case "$STA" in
+	''|00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|FF:FF:FF:FF:FF:FF|00:00:00:00:00:00:00:00) exit 0 ;;
+esac
+
 # mesh 回程口不算终端设备。wl5/wl9 是小米常见的回程口；
 # 注意别把 wl0/wl1 排除掉 —— 那是 5G / 2.4G 主网射频。
 case "$DEVNAME" in

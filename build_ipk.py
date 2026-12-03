@@ -18,8 +18,8 @@ import tarfile
 import time
 
 PKG = "luci-app-mi-device-monitor"
-VERSION = "1.21"
-RELEASE = "1"
+VERSION = "1.22"
+RELEASE = "2"
 ARCH = "all"
 
 HERE = os.path.dirname(os.path.abspath(__file__))

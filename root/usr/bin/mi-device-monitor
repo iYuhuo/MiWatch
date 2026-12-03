@@ -241,11 +241,13 @@ lock_acquire() {
 			continue
 		fi
 		i=$((i + 1))
-		if [ "$i" -ge 150 ]; then
+		if [ "$i" -ge 15 ]; then
 			log "等锁 15 秒未拿到，本轮降级不加锁继续"
 			return 0
 		fi
-		sleep 0.1
+		# 这个 busybox 的 sleep 不认小数（0.1 会报 invalid number 并立刻返回，
+		# 等于忙等刷日志），所以睡整数秒，15 次正好 15 秒
+		sleep 1
 	done
 }
 
@@ -993,19 +995,25 @@ cmd_digest() {
 	log "已推送每日汇总（设备 ${n} 台）"
 }
 
+# 把 "08"/"09" 这类带前导零的数字洗成 8/9：
+# busybox ash 的 $((08)) 按八进制解析，8/9 非法 → "arithmetic syntax error"。
+# （[ "08" -lt "10" ] 是十进制比较没这个问题，但 $(( )) 必须先洗）
+dec() {
+	local v="${1:-0}"
+	while [ -n "$v" ] && [ "${v#0}" != "$v" ]; do v=${v#0}; done
+	[ -n "$v" ] || v=0
+	printf '%s' "$v"
+}
+
 maybe_digest() {
 	local dh dm hh mm td
 
 	[ "$(cfg digest_enable)" = "1" ] || return 0
 
-	dh=$(cfg digest_hour)
-	[ -n "$dh" ] || dh=21
-	dm=$(cfg digest_minute)
-	[ -n "$dm" ] || dm=0
-	hh=$(date '+%H')
-	hh=$((hh + 0))
-	mm=$(date '+%M')
-	mm=$((mm + 0))
+	dh=$(cfg digest_hour);   [ -n "$dh" ] || dh=21; dh=$(dec "$dh")
+	dm=$(cfg digest_minute); [ -n "$dm" ] || dm=0;  dm=$(dec "$dm")
+	hh=$(dec "$(date '+%H')")
+	mm=$(dec "$(date '+%M')")
 	[ "$hh" -lt "$dh" ] && return 0
 	[ "$hh" -eq "$dh" ] && [ "$mm" -lt "$dm" ] && return 0
 
@@ -1014,6 +1022,31 @@ maybe_digest() {
 	echo "$td" > "$DIGEST_MARK"
 
 	cmd_digest
+}
+
+# ── MAC 合法性 ───────────────────────────────────────
+# 只认真正的单播 MAC：
+#   * 格式必须是 xx:xx:xx:xx:xx:xx
+#   * 排除全零 00:00:00:00:00:00（小米 iwevent 在终端刚关联/驱动抖动时会推空地址，
+#     以前会把「一个不存在的设备」当成新设备推上线，1 分钟后再推下线）
+#   * 排除广播 ff:ff:ff:ff:ff:ff
+#   * 排除组播（首字节最低位为 1）—— 组播地址不是终端设备
+# 注意：随机 MAC（本地管理位）是合法终端，不能排除，所以只查最低位是不是 1。
+mac_ok() {
+	local m="$1" o1
+	case "$m" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+		*) return 1 ;;
+	esac
+	case "$m" in
+		00:00:00:00:00:00|ff:ff:ff:ff:ff:ff) return 1 ;;
+	esac
+	o1=${m%%:*}
+	case "$o1" in
+		?[02468ace]) ;;
+		*) return 1 ;;
+	esac
+	return 0
 }
 
 # ── 小米路由事件（iwevent 钩子回调）──────────────────
@@ -1044,10 +1077,7 @@ cmd_event() {
 	iface="${5:-}"
 	ev="${6:-}"
 
-	case "$mac" in
-		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
-		*) log "事件 MAC 非法，已忽略：${1:-空}"; return 0 ;;
-	esac
+	mac_ok "$mac" || { log "事件 MAC 非法/全零/组播，已忽略：${1:-空}"; return 0; }
 
 	[ "$(cfg event_enable)" = "0" ] && return 0
 	[ "$(cfg enabled)" = "1" ] || return 0
@@ -1506,8 +1536,11 @@ cmd_alive() {
 
 	mkdir -p "$RUNDIR" 2>/dev/null
 
-	echo "${csv:-}" | tr ',' '\n' | tr 'A-Z' 'a-z' \
-		| grep -E '^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f]){5}$' > "$ARP_OK" 2>/dev/null
+	# 只留下真正的单播 MAC（全零/广播/组播一律丢掉，见 mac_ok）
+	: > "$ARP_OK" 2>/dev/null
+	for m in $(echo "${csv:-}" | tr ',' ' ' | tr 'A-Z' 'a-z'); do
+		mac_ok "$m" && echo "$m" >> "$ARP_OK"
+	done
 	date +%s > "$ARP_HB"
 	# 小米侧 hostapd 的实时 RSSI：mac~rssi,mac~rssi（老脚本不带这个参数就清空）
 	if [ -n "$rcsv" ]; then
