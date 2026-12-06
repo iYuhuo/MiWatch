@@ -21,6 +21,7 @@ RSSI="$RUNDIR/rssi.tsv"             # 小米侧 hostapd 上报：mac <TAB> rssi 
 SYSNFO="$RUNDIR/sysinfo"            # 小米侧真实系统指标：cpu/load/mem/mt/temp/ts
 TYPES="$RUNDIR/types.tsv"           # 设备连接类型：mac <TAB> wifi/line（小米 device_list 接口）
 TOMB="$RUNDIR/off_recent.tsv"       # 刚判死不久的设备：mac <TAB> 时间 <TAB> 原因 <TAB> ip <TAB> 名称
+EVENT_RECENT="$RUNDIR/event_recent.tsv" # 短时间重复事件去重：mac <TAB> action <TAB> 时间
 FORCE="$RUNDIR/force_check"         # 存在即要求立刻做一次完整对账
 LOCK="$RUNDIR/lock"                 # event 与 check 都要改 devices.tsv，用目录锁串行
 TAB=$(printf '\t')
@@ -1075,6 +1076,19 @@ mac_ok() {
 	return 0
 }
 
+# 同一 MAC 的同一事件在小米 iwevent 中可能短时间重复发出（实测 DISASSOC 连续 3~5 次）。
+# 只去重 5 秒内的完全相同事件；不同 action、超过窗口的真实重连不受影响。
+event_duplicate() {
+	local m="$1" a="$2" now="$3" old
+	[ -f "$EVENT_RECENT" ] || : > "$EVENT_RECENT"
+	old=$(awk -F '\t' -v m="$m" -v a="$a" -v now="$now" \
+		'$1==m && $2==a && (now-$3) >= 0 && (now-$3) <= 5 { print 1; exit }' "$EVENT_RECENT" 2>/dev/null)
+	awk -F '\t' -v now="$now" '($3 !~ /^[0-9]+$/ || now-$3 <= 5) { print }' "$EVENT_RECENT" > "$EVENT_RECENT.tmp" 2>/dev/null \
+		&& mv "$EVENT_RECENT.tmp" "$EVENT_RECENT"
+	printf '%s\t%s\t%s\n' "$m" "$a" "$now" >> "$EVENT_RECENT"
+	[ "$old" = "1" ]
+}
+
 # ── 小米路由事件（iwevent 钩子回调）──────────────────
 # 小米路由在 /etc/iwevent.d 的钩子里把 $STA/$ACTION 推过来，这里负责状态与推送。
 # ASSOC 与 AUTHORIZE 是同一台设备入网的两条事件（authorize=1 时连发），按 MAC 去重。
@@ -1113,6 +1127,12 @@ cmd_event() {
 	lock_acquire
 	[ -f "$STATE" ] || : > "$STATE"
 	now=$(date +%s)
+
+	if event_duplicate "$mac" "$action" "$now"; then
+		log "重复事件已忽略：${mac} ${action}"
+		lock_release
+		return 0
+	fi
 
 	# 回连事件必须先撤销挂起，再扫挂起表。
 	# 反过来的话，宽限设成 0 秒时这一拍会先把「下线」推出去，
