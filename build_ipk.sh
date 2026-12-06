@@ -10,7 +10,7 @@ OUT=${2:-$SELF_DIR}
 
 PKG=luci-app-mi-device-monitor
 VER=1.23
-REL=2
+REL=3
 ARCH=all
 
 W=$(mktemp -d)

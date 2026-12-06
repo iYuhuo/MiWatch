@@ -19,7 +19,7 @@ import time
 
 PKG = "luci-app-mi-device-monitor"
 VERSION = "1.23"
-RELEASE = "2"
+RELEASE = "3"
 ARCH = "all"
 
 HERE = os.path.dirname(os.path.abspath(__file__))

@@ -1469,11 +1469,21 @@ cmd_probe_tick() {
 			stt = "ok"
 
 			if (!alive) {
-				# 小米自己的列表里没有它：有线设备一拍即判，无线等两拍稳一下
-				miss = miss + 1
-				fn = 0
-				if ((m in wired) ? (miss >= 1) : (miss >= 2)) verdict = "GONE"
-				else stt = "wan"
+				# 小米列表会延迟消失：列表刚没了时，仍要用 STATE 里最后一次 RSSI
+				# + 本轮明确 ping 失败来判「信号弱」，不能直接绕过阈值走 GONE。
+				# 这样 RSSI 延迟不会把「信号弱 + ping 不通」拖到十几分钟后。
+				if (!(m in wired) && pgok == 0 && RSOK == 1 && saw == 1 && rss_weak) {
+					fn = fn + 1
+					miss = 0
+					if (fn >= FA) verdict = "WEAK"
+					else stt = "weak"
+				} else {
+					# 小米自己的列表里没有它：有线设备一拍即判，无线等两拍稳一下
+					miss = miss + 1
+					fn = 0
+					if ((m in wired) ? (miss >= 1) : (miss >= 2)) verdict = "GONE"
+					else stt = "wan"
+				}
 			} else {
 				miss = 0
 				if (pgok == 1) {
