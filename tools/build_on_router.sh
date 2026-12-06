@@ -53,7 +53,7 @@ SIZE=$(du -sb rootfs 2>/dev/null | awk '{print $1}')
 
 cat > control/control <<EOF
 Package: luci-app-mi-device-monitor
-Version: 1.23-r3
+Version: 1.23-r4
 Depends: luci-base, curl, jq
 Section: luci
 Priority: optional

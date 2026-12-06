@@ -1299,7 +1299,7 @@ merge_rssi() {
 }
 
 cmd_probe_tick() {
-	local gw user pass stok list now n i revived m name ip xname n_now rs
+	local gw user pass stok list now n i revived m name ip xname n_now rs state_sig apply_sig
 
 	[ "$(cfg enabled)" = "1" ] || return 0
 	[ "$(probe_on)" = "1" ] || return 0
@@ -1318,6 +1318,9 @@ cmd_probe_tick() {
 	[ -n "$list" ] || { mi_stok_clear; return 0; }
 
 	now=$(date +%s)
+	# 探活会先做网络请求再拿锁；记住输入状态的校验和，防止期间事件线程
+	# 修改 STATE 后，旧快照把事件结果覆盖回去。
+	state_sig=$(cksum "$STATE" 2>/dev/null)
 
 	# 1) 列表里「算在线」的 MAC（T0：固件明确说离线的不算）
 	# 墓碑里的设备也不算在线：小米自己还挂着，我们这边已经判死了
@@ -1514,6 +1517,12 @@ cmd_probe_tick() {
 	[ -s "$RUNDIR/plan.tsv" ] || return 0
 
 	lock_acquire
+	apply_sig=$(cksum "$STATE" 2>/dev/null)
+	if [ "$state_sig" != "$apply_sig" ]; then
+		log "探活快照过期：事件期间在线表已变化，本轮结果丢弃，避免覆盖事件状态"
+		lock_release
+		return 0
+	fi
 
 	: > "$RUNDIR/new.tsv"
 	: > "$RUNDIR/probe.new"
