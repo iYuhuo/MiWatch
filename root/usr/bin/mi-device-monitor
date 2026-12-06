@@ -574,7 +574,9 @@ commit_pending_locked() {
 
 sweep_pending_locked() {
 	[ -f "$PEND" ] || return 0
-	local m row name hm ip reason all_rows="" all_seen=""
+	local m row name hm ip reason all_rows="" all_seen="" rtmp="$RUNDIR/msg_sweep.tmp"
+
+	: > "$rtmp"
 
 	for m in $(awk -F'\t' '{ print $1 }' "$PEND" 2>/dev/null); do
 		[ -n "$m" ] || continue
@@ -589,8 +591,10 @@ sweep_pending_locked() {
 		hm=$(echo "$row" | cut -f2)
 		ip=$(echo "$row" | cut -f3)
 		reason=$(echo "$row" | cut -f4)
-		all_rows="${all_rows}$(row_offline "$name" "$hm" "$ip" "$reason")"
+		row_offline "$name" "$hm" "$ip" "$reason" >> "$rtmp"
 	done
+	[ -s "$rtmp" ] && all_rows=$(cat "$rtmp")
+	rm -f "$rtmp" 2>/dev/null
 
 	if [ -n "$all_rows" ]; then
 		if [ "$(cfg notify_offline)" = "1" ]; then
@@ -873,6 +877,8 @@ _do_check() {
 	newstate="$RUNDIR/new.tsv"
 	: > "$newstate"
 	online_msg=""
+	: > "$RUNDIR/msg_online.tmp"
+	: > "$RUNDIR/msg_offline.tmp"
 
 	# 遍历当前在线设备：新出现=上线
 	while IFS="$TAB" read -r m ip xname rssi; do
@@ -913,11 +919,13 @@ _do_check() {
 		else
 			printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$now" "$now" "$ip" "$xname" "$rssi" >> "$newstate"
 			if [ "$(cfg notify_online)" = "1" ]; then
-				online_msg="${online_msg}$(row_online "$name" "$ip" "$m")"
+				# 直接追加到文件：$(...) 会吃掉行尾换行，多条设备会挤成一行
+				row_online "$name" "$ip" "$m" >> "$RUNDIR/msg_online.tmp"
 			fi
 			log "设备上线：${name} ${m} ${ip}"
 		fi
 	done < "$cur"
+	[ -s "$RUNDIR/msg_online.tmp" ] && online_msg=$(cat "$RUNDIR/msg_online.tmp")
 
 	# 遍历上一轮设备：本轮不在=下线，算在线时长
 	offline_msg=""
@@ -942,11 +950,12 @@ _do_check() {
 		name=$(device_name "$m" "$xname")
 		hm=$(human_dur "$dur")
 		if [ "$(cfg notify_offline)" = "1" ] && [ "$dur" -ge $((qm * 60)) ]; then
-			offline_msg="${offline_msg}$(row_offline "$name" "$hm" "$ip" GONE)"
+			row_offline "$name" "$hm" "$ip" GONE >> "$RUNDIR/msg_offline.tmp"
 		fi
 		log "设备下线：${name} ${m} 在线 ${hm}"
 		probe_del "$m"
 	done < "$STATE"
+	[ -s "$RUNDIR/msg_offline.tmp" ] && offline_msg=$(cat "$RUNDIR/msg_offline.tmp")
 
 	mv "$newstate" "$STATE"
 
@@ -975,16 +984,27 @@ _do_check() {
 # ── 每日在线时长汇总 ─────────────────────────────────
 
 cmd_digest() {
-	local now n m since last ip xname dur name dd dr body head rt_msg
+	local now n m since last ip xname dur name dd dr
+	local cpu ld mem mtp tp up l1 l2 l3
+	local dev_tmp rt_tmp out_tmp
 
 	now=$(date +%s)
 	n=0
 	dd=$(cfg digest_devices); [ -n "$dd" ] || dd=1
 	dr=$(cfg digest_router); [ -n "$dr" ] || dr=1
-	body=""
-	rt_msg=""
+	dev_tmp="$RUNDIR/msg_dig_dev.tmp"
+	rt_tmp="$RUNDIR/msg_dig_rt.tmp"
+	out_tmp="$RUNDIR/msg_dig.tmp"
+	: > "$dev_tmp"
+	: > "$rt_tmp"
 
+	# 设备清单：逐行 printf 追加到文件。
+	# 以前用 $(printf ...) 拼进变量，命令替换会把行尾换行吃掉，
+	# 多台设备就挤成一行；写文件才保得住每条一行。
 	if [ "$dd" = "1" ] && [ -f "$STATE" ]; then
+		if [ "$(use_table)" = "1" ]; then
+			printf '| 设备 | 在线时长 | IP |\n| --- | --- | --- |\n' >> "$dev_tmp"
+		fi
 		while IFS="$TAB" read -r m since last ip xname; do
 			[ -n "$m" ] || continue
 			n=$((n + 1))
@@ -992,36 +1012,78 @@ cmd_digest() {
 			[ "$dur" -ge 0 ] 2>/dev/null || dur=0
 			name=$(device_name "$m" "$xname")
 			if [ "$(use_table)" = "1" ]; then
-				body="${body}$(printf '| %s | %s | %s |\n' "$(cize "$(color_of font_ok '#92D050')" "**$name**")" "$(human_dur "$dur")" "${ip:--}")"
+				printf '| %s | %s | %s |\n' "$name" "$(human_dur "$dur")" "${ip:--}" >> "$dev_tmp"
 			else
-				body="${body}$(printf '> %s\n> 已在线：**%s**\n> IP：%s\n\n' "$(cize "$(color_of font_ok '#92D050')" "**$name**")" "$(human_dur "$dur")" "${ip:--}")"
+				printf '> %s **%s** · %s\n> `%s`\n\n' \
+					"$(cize "$(color_of font_ok '#92D050')" '●')" "$name" "$(human_dur "$dur")" "${ip:--}" >> "$dev_tmp"
 			fi
 		done < "$STATE"
 	fi
 
 	if [ "$dr" = "1" ]; then
-		rt_msg=$(cmd_sys 2>/dev/null | awk -F= '
-			$1=="cpu_usage" { printf "CPU 使用率：%s\n", $2 }
-			$1=="load"      { printf "CPU 负载：%s\n", $2 }
-			$1=="mem"       { printf "内存占用：%s\n", $2 }
-			$1=="mem_total" { printf "内存总量：%s\n", $2 }
-			$1=="temp"      { printf "温度：%s\n", $2 }
-			$1=="uptime"    { printf "运行时长：%s\n", $2 }
-			$1=="online"    { printf "在线设备：%s 台\n", $2 }')
+		while IFS='=' read -r k v; do
+			case "$k" in
+				cpu_usage) cpu="$v" ;;
+				load)      ld="$v" ;;
+				mem)       mem="$v" ;;
+				mem_total) mtp="$v" ;;
+				temp)      tp="$v" ;;
+				uptime)    up="$v" ;;
+			esac
+		done <<EOF
+$(cmd_sys 2>/dev/null)
+EOF
+		# 三个字段合成一行，别再做成一字段一块的碎片排版
+		l1=""
+		[ -n "$cpu" ] && l1="CPU ${cpu}"
+		[ -n "$ld" ]  && l1="${l1:+${l1} · }负载 ${ld}"
+		l2=""
+		if [ -n "$mem" ]; then
+			l2="内存 ${mem}"
+			[ -n "$mtp" ] && l2="${l2}（共 ${mtp}）"
+		fi
+		[ -n "$up" ] && l2="${l2:+${l2} · }运行 ${up}"
+		l3=""
+		# 温度只在固件真的给了数值时才显示，避免出现「温度 固件未提供」这种怪句子
+		case "$tp" in
+			''|*[!0-9.]*) ;;
+			*) l3="温度 ${tp}" ;;
+		esac
+
+		[ -n "$l1" ] && printf '> %s\n' "$l1" >> "$rt_tmp"
+		[ -n "$l2" ] && printf '> %s\n' "$l2" >> "$rt_tmp"
+		[ -n "$l3" ] && printf '> %s\n' "$l3" >> "$rt_tmp"
 	fi
 
-	if [ -z "$body" ] && [ -z "$rt_msg" ]; then
+	if [ ! -s "$dev_tmp" ] && [ ! -s "$rt_tmp" ]; then
+		rm -f "$dev_tmp" "$rt_tmp" 2>/dev/null
 		log "汇总：没有可汇总的内容"
 		return 0
 	fi
 
-	head="> $(date '+%m-%d %H:%M') · 设备 ${n} 台\n\n"
-	[ -n "$body" ] && body="**在线设备**（${n} 台）\n\n${body}\n"
-	[ -n "$rt_msg" ] && rt_msg="$(printf '%s\n' "$rt_msg" | sed 's/^/> /')"
+	# 整条正文一次成型写进文件，再交给 notify；
+	# 全程用 printf 格式串而不是在变量里塞 \n —— 那样 \n 只会是字面两个字。
+	{
+		if [ "$dd" = "1" ]; then
+			printf '> **%s** · 在线 **%s** 台\n\n' "$(date '+%m-%d %H:%M')" "$n"
+		else
+			printf '> **%s**\n\n' "$(date '+%m-%d %H:%M')"
+		fi
+		if [ -s "$dev_tmp" ]; then
+			printf '**在线设备**\n\n'
+			cat "$dev_tmp"
+		fi
+		if [ -s "$rt_tmp" ]; then
+			printf '**路由状态**\n\n'
+			cat "$rt_tmp"
+		fi
+	} > "$out_tmp"
 
 	notify "$(cize "$(color_of font_title '#6A65FF')" "每日汇总 · $(date '+%m-%d %H:%M')")" \
-		"$(printf '%s%s%s' "$head" "$body" "$rt_msg")"
+		"$(cat "$out_tmp")"
 	log "已推送每日汇总（设备 ${n} 台）"
+
+	rm -f "$dev_tmp" "$rt_tmp" "$out_tmp" 2>/dev/null
 }
 
 # 把 "08"/"09" 这类带前导零的数字洗成 8/9：
@@ -1746,6 +1808,10 @@ cmd_loop() {
 
 	while true; do
 		now=$(date +%s)
+		# 汇总到点就发：以前只在 cmd_check 里判，而 check 是 interval 分钟一次，
+		# 定 10:00 实际上会拖到 10:03~10:10 才发。放到主循环里按拍检查，
+		# 探活开着时就是 60 秒一次，误差不超过一拍。
+		maybe_digest
 		if [ "$(probe_on)" = "1" ]; then
 			cmd_probe_tick
 			if [ $((now - last_rec)) -ge $((iv * 60)) ]; then
@@ -1877,7 +1943,15 @@ cmd_test() {
 	if [ "$(use_table)" = "1" ]; then
 		notify "$t" "$(printf '> 收到这条说明通道已通 · 当前在线 **2** 台\n\n| 设备 | IP | MAC |\n| --- | --- | --- |\n| %s | 192.168.1.10 | AA:BB:CC:DD:EE:01 |\n| %s | 192.168.1.11 | AA:BB:CC:DD:EE:02 |\n\n| 设备 | 在线时长 | IP |\n| --- | --- | --- |\n| %s | 5小时33分 | 192.168.1.11 |\n' "$(cize "$ok_c" '**设备 A**')" "$(cize "$ok_c" '**设备 B**')" "$(cize "$fail_c" '**设备 B**')")"
 	else
-		notify "$t" "$(printf '> 收到这条说明通道已通 · 当前在线 **2** 台\n\n%s%s%s' "$(row_online '设备 A' '192.168.1.10' 'AA:BB:CC:DD:EE:01')" "$(row_online '设备 B' '192.168.1.11' 'AA:BB:CC:DD:EE:02')" "$(row_offline '设备 B' '5小时33分' '192.168.1.11')")"
+		# 同样走「先写文件再读」，否则 $(row_...) 会把行尾换行吃掉，两台设备挤成一行
+		local tt="$RUNDIR/msg_test.tmp"
+		: > "$tt"
+		printf '> 收到这条说明通道已通 · 当前在线 **2** 台\n\n' >> "$tt"
+		row_online '设备 A' '192.168.1.10' 'AA:BB:CC:DD:EE:01' >> "$tt"
+		row_online '设备 B' '192.168.1.11' 'AA:BB:CC:DD:EE:02' >> "$tt"
+		row_offline '设备 B' '5小时33分' '192.168.1.11' 'WEAK' >> "$tt"
+		notify "$t" "$(cat "$tt")"
+		rm -f "$tt" 2>/dev/null
 	fi
 
 	echo "已发送测试推送，请查看钉钉/Bark。"
