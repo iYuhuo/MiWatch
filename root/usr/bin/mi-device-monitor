@@ -183,7 +183,8 @@ row_online() {  # $1=名称 $2=IP $3=MAC
 	if [ "$(use_table)" = "1" ]; then
 		printf '| %s | %s | %s |\n' "$(cize "$(color_of font_ok '#92D050')" "**$1**")" "${2:--}" "$3"
 	else
-		printf '> %s  ·  IP %s  ·  %s\n\n' "$(cize "$(color_of font_ok '#92D050')" "**$1**")" "${2:--}" "$3"
+		printf '> %s **%s**\n> IP：`%s`\n> MAC：`%s`\n\n' \
+			"$(cize "$(color_of font_ok '#92D050')" '●')" "$1" "${2:--}" "$3"
 	fi
 }
 
@@ -202,7 +203,8 @@ row_offline() { # $1=名称 $2=时长 $3=IP $4=原因码（可选：GONE/SILENT/
 	if [ "$(use_table)" = "1" ]; then
 		printf '| %s%s | %s | %s |\n' "$(cize "$(color_of font_fail '#FF6666')" "**$1**")" "$tag" "$2" "${3:--}"
 	else
-		printf '> %s%s\n> 在线时长：**%s**\n> IP：%s\n\n' "$(cize "$(color_of font_fail '#FF6666')" "**$1**")" "$tag" "$2" "${3:--}"
+		printf '> %s **%s**%s\n> 在线时长：**%s**\n> IP：`%s`\n\n' \
+			"$(cize "$(color_of font_fail '#FF6666')" '●')" "$1" "$tag" "$2" "${3:--}"
 	fi
 }
 
