@@ -19,7 +19,16 @@ ARP_LOST="$RUNDIR/arp_lost"         # 小米侧上报告知「已消失」的 MA
 ARP_HB="$RUNDIR/arp_hb"             # 小米侧上报的心跳时间
 RSSI="$RUNDIR/rssi.tsv"             # 小米侧 hostapd 上报：mac <TAB> rssi <TAB> 时间
 SYSNFO="$RUNDIR/sysinfo"            # 小米侧真实系统指标：cpu/load/mem/mt/temp/ts
-TYPES="$RUNDIR/types.tsv"           # 设备连接类型：mac <TAB> wifi/line（小米 device_list 接口）
+TYPES="$RUNDIR/types.tsv"           # 小米 device_list 的原始 type（仅供参考，不再直接决定判定）
+CONN="$RUNDIR/conn.tsv"             # 连接方式：mac <TAB> wlan/lan/unknown <TAB> 来源 <TAB> 时间 <TAB> 曾无线
+HIST="$RUNDIR/history.tsv"          # 入场历史：mac <TAB> 首见 <TAB> 最后上线 <TAB> 最后下线 <TAB> 24h掉线 <TAB> 窗口起点 <TAB> 抖动
+GATE="$RUNDIR/notify_gate.tsv"      # 推送闸门：mac <TAB> 上次上线推送 <TAB> 上次下线推送
+EVENT_SEEN="$RUNDIR/event_seen.tsv" # 收到过 Wi-Fi 事件：mac <TAB> 最近事件时间
+MIVER="$RUNDIR/xiaomi_ver"          # 小米侧脚本上报的版本
+MIDIAG="$RUNDIR/mi_diag"            # 小米侧 dmesg 健康计数（仅供诊断）
+FRESH="$RUNDIR/fresh.tsv"           # 本拍 hostapd 实时 RSSI 名单
+FRESH_EVER="$RUNDIR/fresh_ever.tsv" # 历史上报过实时 RSSI 的 MAC
+SOFT_VER="1.24"
 TOMB="$RUNDIR/off_recent.tsv"       # 刚判死不久的设备：mac <TAB> 时间 <TAB> 原因 <TAB> ip <TAB> 名称
 EVENT_RECENT="$RUNDIR/event_recent.tsv" # 短时间重复事件去重：mac <TAB> action <TAB> 时间
 FORCE="$RUNDIR/force_check"         # 存在即要求立刻做一次完整对账
@@ -86,6 +95,11 @@ trim_log() {
 }
 
 cfg() {
+	# 测试/排障用：MI_RUNDIR 下放一个 cfg.<项名> 文件即可覆盖 uci（生产环境没有这个文件）
+	if [ -n "${MI_RUNDIR:-}" ] && [ -f "$RUNDIR/cfg.$1" ]; then
+		cat "$RUNDIR/cfg.$1" 2>/dev/null
+		return 0
+	fi
 	uci -q get "$CONF.main.$1" 2>/dev/null
 }
 
@@ -134,6 +148,10 @@ device_name() {
 human_dur() {
 	local s="$1" d h m
 	[ "$s" -ge 0 ] 2>/dev/null || s=0
+	if [ "$s" -lt 60 ]; then
+		echo "不到1分钟"
+		return 0
+	fi
 	d=$((s / 86400))
 	h=$(((s % 86400) / 3600))
 	m=$(((s % 3600) / 60))
@@ -296,11 +314,17 @@ pend_reason() { # $1=mac  → GONE / SILENT / KICK / DISASSOC
 }
 
 # 挂起项该等多久：被踢/静默用较短宽限，DISASSOC 沿用 event_grace
-pend_grace() { # $1=原因
+pend_grace() { # $1=原因 → 实际生效的宽限（不小于一个探活周期）
+	local g ps
 	case "${1:-DISASSOC}" in
-		DISASSOC) event_grace ;;
-		*) silent_grace ;;
+		DISASSOC) g=$(event_grace) ;;
+		*) g=$(silent_grace) ;;
 	esac
+	# 宽限比探活周期还短的话，日志里「X 秒内回连则不推」就是假话
+	# （实际要等下一拍才提交），这里统一抬到 探活周期 + 5 秒。
+	ps=$(probe_sec)
+	[ "$g" -ge $((ps + 5)) ] 2>/dev/null || g=$((ps + 5))
+	echo "$g"
 }
 
 # ── devices.tsv 读写小工具 ──────────────────────────
@@ -342,6 +366,21 @@ event_grace() {
 # 静默/被踢判定的宽限（比 DISASSOC 短：这两条本身就已是"人走了"的证据）
 silent_grace() {
 	cfg_num silent_grace 30 0 600
+}
+
+tomb_ttl() { cfg_num tomb_ttl 1800 60 604800 ; }
+flap_window() { cfg_num flap_window 1800 0 604800 ; }
+notify_cooldown() { cfg_num notify_cooldown 900 0 86400 ; }
+# 有线：小米侧的有线在线列表是及时的，默认 1 拍即判；万一实测滞后可调到 2
+lan_miss() { cfg_num lan_miss 1 1 10 ; }
+ping_backoff() { cfg_num ping_backoff 3 1 20 ; }
+probe_cap() { cfg_num probe_cap 32 4 200 ; }
+group_window() { cfg_num group_window 600 0 86400 ; }
+
+# 整份小米列表里有没有任何一台带信号值（没有 = 这固件不给信号，禁用信号判据）
+rssi_ok() {
+	[ -f "$RUNDIR/raw.tsv" ] || return 0
+	awk -F'\t' '$5 ~ /^-?[0-9]+$/ && $5 + 0 != 0 { print 1; exit }' "$RUNDIR/raw.tsv" 2>/dev/null
 }
 
 # 快速探活（1.9）：总开关 / 采样秒 / 判死连续次数 / 跳过名单
@@ -440,11 +479,298 @@ probe_mark_ok() { # $1=mac $2=信号
 	probe_set "$1" 0 "$o" "$t" 0 ok "${2:-}" "$saw"
 }
 
+# ── 连接方式 / 入场历史 / 推送闸门 ─────────────────────
+# 有线和无线的证据特性完全不同（小米侧有线列表及时、无线列表滞后十几分钟），
+# 所以这里只做「定性」，判定逻辑本身在 judge_lan() / judge_wlan() 里各走一套。
+
+conn_get() { # $1=mac $2=字段号(2=conn 3=来源 4=时间 5=曾无线)
+	[ -f "$CONN" ] || return 0
+	awk -F'\t' -v k="$1" -v f="$2" '$1==k { print $f; exit }' "$CONN" 2>/dev/null
+}
+
+conn_set() { # $1=mac $2=conn $3=来源（曾无线只升不降）
+	local now pw
+	now=$(date +%s)
+	pw=$(conn_get "$1" 5)
+	case "$pw" in 1) pw=1 ;; *) pw=0 ;; esac
+	[ "$2" = "wlan" ] && pw=1
+	[ -f "$CONN" ] || : > "$CONN"
+	awk -F'\t' -v OFS='\t' -v k="$1" -v c="$2" -v s="$3" -v n="$now" -v w="$pw" '
+		$1==k { $2=c; $3=s; $4=n; $5=w; hit=1 }
+		{ print }
+		END { if (!hit) print k, c, s, n, w }
+	' "$CONN" > "$CONN.tmp" 2>/dev/null && mv "$CONN.tmp" "$CONN"
+}
+
+# 多证据归一：driver(hostapd 实时名单) > event(收过 Wi-Fi 事件) > api(小米 type 字符串) > inferred(只在列表里)
+# 数字 type（有的固件给 1/2）看不懂就不猜，交给其它证据；ever_wlan 只升不降，不许被 API 抖动翻成有线。
+classify_all() {
+	local alive now
+	alive="${1:-$RUNDIR/alive.tsv}"
+	now=$(date +%s)
+	[ -f "$FRESH_EVER" ] || : > "$FRESH_EVER"
+	[ -f "$EVENT_SEEN" ] || : > "$EVENT_SEEN"
+	[ -f "$TYPES" ] || : > "$TYPES"
+	[ -f "$CONN" ] || : > "$CONN"
+	[ -f "$alive" ] || : > "$alive"
+	awk -F'\t' -v OFS='\t' -v now="$now" \
+		-v FE="$FRESH_EVER" -v ES="$EVENT_SEEN" -v TY="$TYPES" -v CN="$CONN" \
+		-v ST="$STATE" -v AL="$alive" '
+		BEGIN {
+			while ((getline l < FE) > 0) { split(l, a, "\t"); if (a[1] != "") drv[a[1]] = 1 }
+			close(FE)
+			while ((getline l < ES) > 0) { split(l, a, "\t"); if (a[1] != "") evs[a[1]] = 1 }
+			close(ES)
+			while ((getline l < TY) > 0) { split(l, a, "\t"); if (a[1] != "" && a[2] != "") ty[a[1]] = a[2] }
+			close(TY)
+			while ((getline l < CN) > 0) {
+				split(l, a, "\t")
+				if (a[1] == "") continue
+				old[a[1]] = a[2]; oldsrc[a[1]] = a[3]; oldew[a[1]] = a[5] + 0
+				seen[a[1]] = 1
+			}
+			close(CN)
+		}
+		FILENAME == ST { if ($1 != "") seen[$1] = 1; next }
+		FILENAME == AL { if ($1 != "") seen[$1] = 1; next }
+		END {
+			for (m in seen) {
+				ew = oldew[m]
+				if ((m in drv) || (m in evs)) ew = 1
+				src = oldsrc[m]
+				t = ty[m]
+				if (m in drv) {
+					conn = "wlan"; src = "driver"
+				}
+				else if ((m in evs) || ew == 1) {
+					conn = "wlan"; src = "event"
+				}
+				else if (t == "wifi" || t == "wireless" || t == "wlan") {
+					conn = "wlan"; src = "api"
+				}
+				else if (t == "line" || t == "wired" || t == "lan" || t == "ethernet") {
+					conn = "lan"; src = "api"
+				}
+				else {
+					# 数字/未知 type：沿用上次结论，没有就按「只在列表里出现」推断为有线
+					if (old[m] == "lan" || old[m] == "wlan") { conn = old[m]; if (src == "") src = "inferred" }
+					else { conn = "unknown"; if (src == "") src = "inferred" }
+				}
+				if (conn == "") conn = "unknown"
+				if (src == "") src = "inferred"
+				print m, conn, src, now, ew + 0
+			}
+			# 这一拍没出现过的设备：保留上次结论（7 天内），否则「曾经无线」的
+			# 记忆会在判死后丢失，下次再出现在列表里就会被当成有线直接放行。
+			for (m in old) {
+				if (m in seen) continue
+				if (oldts[m] + 0 > 0 && now - oldts[m] > 604800) continue
+				print m, old[m], oldsrc[m], oldts[m], oldew[m]
+			}
+		}' "$STATE" "$alive" > "$CONN.new" 2>/dev/null
+	[ -s "$CONN.new" ] && mv "$CONN.new" "$CONN"
+	return 0
+}
+
+hist_get() { # $1=mac $2=字段号(2=首见 3=最后上线 4=最后下线 5=24h掉线 6=窗口起点 7=抖动)
+	[ -f "$HIST" ] || return 0
+	awk -F'\t' -v k="$1" -v f="$2" '$1==k { print $f; exit }' "$HIST" 2>/dev/null
+}
+
+hist_put() { # mac first last_up last_down down24 win flap
+	[ -f "$HIST" ] || : > "$HIST"
+	awk -F'\t' -v OFS='\t' -v k="$1" -v a="$2" -v b="$3" -v c="$4" -v d="$5" -v e="$6" -v f="$7" '
+		$1==k { $2=a; $3=b; $4=c; $5=d; $6=e; $7=f; hit=1 }
+		{ print }
+		END { if (!hit) print k, a, b, c, d, e, f }
+	' "$HIST" > "$HIST.tmp" 2>/dev/null && mv "$HIST.tmp" "$HIST"
+}
+
+hist_mark_up() { # $1=mac $2=now
+	local first
+	first=$(hist_get "$1" 2)
+	[ -n "$first" ] || first="$2"
+	hist_put "$1" "$first" "$2" "$(hist_get "$1" 4)" "$(hist_get "$1" 5)" \
+		"$(hist_get "$1" 6)" "$(hist_get "$1" 7)"
+}
+
+hist_mark_down() { # $1=mac $2=now：记下线时间、24h 掉线次数、抖动标记
+	local now first up cnt win flap
+	now="$2"
+	first=$(hist_get "$1" 2)
+	[ -n "$first" ] || first="$now"
+	up=$(hist_get "$1" 3)
+	cnt=$(hist_get "$1" 5)
+	win=$(hist_get "$1" 6)
+	flap=$(hist_get "$1" 7)
+	case "$cnt" in ''|*[!0-9]*) cnt=0 ;; esac
+	case "$win" in ''|*[!0-9]*) win=0 ;; esac
+	case "$flap" in 1) flap=1 ;; *) flap=0 ;; esac
+	if [ "$win" -eq 0 ] || [ $((now - win)) -gt 86400 ]; then
+		win="$now"; cnt=0; flap=0
+	fi
+	cnt=$((cnt + 1))
+	[ "$cnt" -ge 3 ] && flap=1
+	hist_put "$1" "$first" "$up" "$now" "$cnt" "$win" "$flap"
+}
+
+note_gate() { # $1=mac $2=up|down $3=时间
+	[ -f "$GATE" ] || : > "$GATE"
+	awk -F'\t' -v OFS='\t' -v k="$1" -v d="$2" -v n="$3" '
+		$1==k { if (d=="up") $2=n; else $3=n; hit=1 }
+		{ print }
+		END { if (!hit) { if (d=="up") print k, n, 0; else print k, 0, n } }
+	' "$GATE" > "$GATE.tmp" 2>/dev/null && mv "$GATE.tmp" "$GATE"
+	if [ "$(wc -l < "$GATE" 2>/dev/null)" -gt 300 ]; then
+		tail -n 300 "$GATE" > "$GATE.tmp" 2>/dev/null && mv "$GATE.tmp" "$GATE"
+	fi
+	return 0
+}
+
+# 推送闸门：同一台设备在 notify_cooldown 秒内上/下线各最多推一次，其余只记日志
+notify_allowed() { # $1=mac $2=up|down  → 允许(0) / 抑制(1)
+	local mac dir now cd res
+	mac="$1"
+	dir="$2"
+	now=$(date +%s)
+	cd=$(notify_cooldown)
+	[ "$cd" -gt 0 ] || { note_gate "$mac" "$dir" "$now"; return 0; }
+	[ -f "$GATE" ] || : > "$GATE"
+	res=$(awk -F'\t' -v k="$mac" -v d="$dir" -v n="$now" -v c="$cd" '
+		$1==k { up=$2 + 0; dn=$3 + 0 }
+		END {
+			if (d == "up") print (up > 0 && n - up < c) ? "no" : "yes"
+			else print (dn > 0 && n - dn < c) ? "no" : "yes"
+		}' "$GATE" 2>/dev/null)
+	[ "$res" = "yes" ] || return 1
+	note_gate "$mac" "$dir" "$now"
+	return 0
+}
+
+# 同一台设备的同类日志限流：$1=键 $2=窗口秒 → 允许(0)/抑制(1)
+# 用来压掉「这台 −94dBm 的设备每拍都证据不足」这类每分钟一条的噪声
+log_throttled() {
+	local f="$RUNDIR/throttle.tsv" k="$1" w="$2" now t
+	now=$(date +%s)
+	[ -f "$f" ] || : > "$f"
+	t=$(awk -F'\t' -v k="$k" '$1==k { print $2; exit }' "$f" 2>/dev/null)
+	case "$t" in ''|*[!0-9]*) t=0 ;; esac
+	[ "$t" -gt 0 ] && [ $((now - t)) -lt "$w" ] && return 1
+	awk -F'\t' -v OFS='\t' -v k="$k" -v n="$now" '
+		$1==k { $2=n; hit=1 }
+		{ print }
+		END { if (!hit) print k, n }' "$f" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f"
+	return 0
+}
+
+event_seen_add() { # $1=mac $2=now（保留 7 天，用来判定「这代设备是无线」）
+	local now cut
+	now="${2:-$(date +%s)}"
+	cut=$((now - 604800))
+	[ -f "$EVENT_SEEN" ] || : > "$EVENT_SEEN"
+	{
+		awk -F'\t' -v k="$1" -v c="$cut" '$1 != k && $2 + 0 >= c' "$EVENT_SEEN" 2>/dev/null
+		printf '%s\t%s\n' "$1" "$now"
+	} | tail -n 400 > "$EVENT_SEEN.tmp" 2>/dev/null && mv "$EVENT_SEEN.tmp" "$EVENT_SEEN"
+}
+
+# 入场判定：唯一向 devices.tsv 追加在线记录的入口
+# $1=mac $2=证据(list|event|ping|rssi|revive) $3=ip $4=xname $5=rssi
+# 返回 0=入表并推送 1=入表但不推 2=拒绝入表（证据不足）
+state_admit() {
+	local mac ev ip xname rs now conn first last_down flap thr strong since
+	mac="$1"
+	ev="$2"
+	ip="${3:--}"
+	xname="${4:-}"
+	rs="$5"
+	now=$(date +%s)
+	conn=$(conn_get "$mac" 2)
+	[ -n "$conn" ] || conn=unknown
+	first=$(hist_get "$mac" 2)
+	last_down=$(hist_get "$mac" 4)
+	flap=$(hist_get "$mac" 7)
+	case "$last_down" in ''|*[!0-9]*) last_down=0 ;; esac
+	case "$flap" in 1) ;; *) flap=0 ;; esac
+	since=$(state_get "$mac" 2)
+
+	# 升级前就判死过的设备没有 history：用墓碑补一份，
+	# 否则它在墓碑过期后会再次被当成「新设备」推一条上线（老的刷屏就是这么来的）。
+	if [ -z "$first" ] && [ -f "$TOMB" ]; then
+		td=$(awk -F'\t' -v k="$mac" '$1==k { print $2; exit }' "$TOMB" 2>/dev/null)
+		case "$td" in
+			''|*[!0-9]*) ;;
+			*)
+				hist_put "$mac" "$td" 0 "$td" 1 0 0
+				first="$td"
+				last_down="$td"
+				flap=0
+				;;
+		esac
+	fi
+
+	# 从未见过：真新设备，直接入表并推送
+	if [ -z "$first" ]; then
+		[ -n "$since" ] || since="$now"
+		state_upsert "$mac" "$since" "$now" "$ip" "$xname" "$rs"
+		hist_put "$mac" "$now" "$now" 0 0 0 0
+		return 0
+	fi
+
+	# 有线：列表及时，出现即视为回来；推不推由闸门决定
+	if [ "$conn" = "lan" ]; then
+		[ -n "$since" ] || since="$now"
+		state_upsert "$mac" "$since" "$now" "$ip" "$xname" "$rs"
+		hist_mark_up "$mac" "$now"
+		return 0
+	fi
+
+	# 无线/未知：只要这台设备「死过」，再回来就必须有强证据（不管隔了多久）。
+	# 强证据 = ping 通 / ASSOC 事件 / 实时信号且高于阈值。
+	# 一条 −94dBm 的边缘设备因此不会每次墓碑过期就复活刷一条上线；
+	# 只有人真的走近（信号回到阈值以上）或能 ping 通，才算真的回来。
+	thr=$(rssi_thresh)
+	strong=0
+	case "$ev" in
+		event|ping|revive) strong=1 ;;
+		rssi)
+			case "$rs" in
+				''|'-'|0|0.0) ;;
+				*)
+					if [ "$thr" -lt 0 ] 2>/dev/null; then
+						[ "$rs" -gt "$thr" ] 2>/dev/null && strong=1
+					else
+						strong=1
+					fi
+					;;
+			esac
+			;;
+	esac
+
+	if [ "$last_down" -gt 0 ] 2>/dev/null; then
+		[ "$strong" = 1 ] || return 2
+		[ -n "$since" ] || since="$now"
+		state_upsert "$mac" "$since" "$now" "$ip" "$xname" "$rs"
+		hist_mark_up "$mac" "$now"
+		# 抖动窗口内、或已被标记为不稳定设备 → 只入表不推送
+		if [ $((now - last_down)) -lt "$(flap_window)" ]; then
+			return 1
+		fi
+		[ "$flap" = "1" ] && return 1
+		return 0
+	fi
+
+	[ -n "$since" ] || since="$now"
+	state_upsert "$mac" "$since" "$now" "$ip" "$xname" "$rs"
+	hist_mark_up "$mac" "$now"
+	return 0
+}
+
 # ── 墓碑：刚判死的设备别又被当成「新上线」推一遍 ─────────
 # 小米的列表在我们判死之后还会把这一行挂 10~30 分钟，没了墓碑就会变成
 # 「下线 → 5 分钟后新上线 → 再下线」来回刷屏。
 # 列：mac  判死时间  原因  ip  名称  曾经 ping 通过(1/0)
-TOMB_TTL=600
+# 有效期由 tomb_ttl（uci）决定，默认 1800 秒；每次判死重新计时
 
 tomb_add() { # $1=mac $2=时间 $3=原因 $4=ip $5=名称 $6=曾 ping 通
 	tomb_prune
@@ -454,9 +780,10 @@ tomb_add() { # $1=mac $2=时间 $3=原因 $4=ip $5=名称 $6=曾 ping 通
 # 墓碑仍然有效则输出 1（$2 可选：只要该原因）
 tomb_fresh() {
 	[ -f "$TOMB" ] || return 1
-	local now f
+	local now f t
 	now=$(date +%s)
-	f=$(awk -F'\t' -v k="$1" -v n="$now" -v t="$TOMB_TTL" '$1==k && (n-$2) < t { print $6; exit }' "$TOMB" 2>/dev/null)
+	t=$(tomb_ttl)
+	f=$(awk -F'\t' -v k="$1" -v n="$now" -v t="$t" '$1==k && (n-$2) < t { print $6; exit }' "$TOMB" 2>/dev/null)
 	[ -n "$f" ] || return 1
 	echo "$f"
 	return 0
@@ -469,9 +796,21 @@ tomb_del() {
 
 tomb_prune() {
 	[ -f "$TOMB" ] || return 0
-	local now
+	local now t
 	now=$(date +%s)
-	awk -F'\t' -v n="$now" -v t="$TOMB_TTL" '(n-$2) < t' "$TOMB" > "$TOMB.tmp" 2>/dev/null && mv "$TOMB.tmp" "$TOMB"
+	t=$(tomb_ttl)
+	# 先记下要过期的条目，删掉前把「判死过」这件事落到 history。
+	# 否则墓碑一过期，它再出现在小米列表里就会被当成全新设备，又是一条「设备上线」
+	# —— 夜间反复上下线的另一半原因就在这里。
+	awk -F'\t' -v n="$now" -v t="$t" '(n-$2) >= t { print $1 "\t" $2 }' "$TOMB" > "$RUNDIR/tomb_exp.tmp" 2>/dev/null
+	if [ -s "$RUNDIR/tomb_exp.tmp" ]; then
+		while IFS="$TAB" read -r _m _ts; do
+			[ -n "$_m" ] || continue
+			[ -n "$(hist_get "$_m" 2)" ] || hist_put "$_m" "$_ts" 0 "$_ts" 1 0 0
+		done < "$RUNDIR/tomb_exp.tmp"
+	fi
+	rm -f "$RUNDIR/tomb_exp.tmp" 2>/dev/null
+	awk -F'\t' -v n="$now" -v t="$t" '(n-$2) < t' "$TOMB" > "$TOMB.tmp" 2>/dev/null && mv "$TOMB.tmp" "$TOMB"
 }
 
 # 已过宽限的挂起项真正判下线（调用方必须已持锁）
@@ -493,34 +832,56 @@ dedup_offline_names() {
 
 # 检查同一备注别名的其它 MAC 是否仍在线（用于抑制「换链路」造成的误报）
 # $1=当前mac（小写） $2=设备显示名 → 输出第一个在线的兄弟 MAC（无则无输出）
-alias_siblings_online() {
-	local cur="$1" lname xname mac
-	# 把名字转小写，用于不区分大小写比对
-	lname=$(echo "$2" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+# 同一备注别名的多条 MAC 视为同一台物理设备（换 MAC / 换链路）。
+# 只做「别名完全相同」的比对 —— 以前用子串 grep，备注「爸」会匹配到「爸2」，
+# 导致真实下线被错误抑制。
+alias_group_online() { # $1=当前mac（小写） $2=显示名 → 输出仍在线的兄弟 MAC
+	local cur="$1" name="$2" mac
+	[ -n "$name" ] || return 0
 	[ -f "$CONFFILE" ] || return 0
-	awk -F"'" -v CUR="$cur" -v LNAME="$lname" '
+	for mac in $(awk -F"'" -v CUR="$cur" -v NAME="$name" '
 		/^[[:space:]]*list item/ {
 			split($2, a, "=")
-			mac = tolower(a[1])
-			if (mac == "" || mac == CUR) next
-			nm = a[2]
-			gsub(/[A-Z]/, "", nm)   # 不好用，改用自定义小写
-		}' "$CONFFILE" 2>/dev/null   # placeholder – use shell loop below
-	while IFS= read -r line; do
-		case "$line" in *"list item"*) ;; *) continue ;; esac
-		mac=$(printf '%s' "$line" | sed "s/.*list item '\([0-9A-Fa-f:]*\)=.*/\1/" | tr 'A-Z' 'a-z')
-		xname=$(printf '%s' "$line" | sed "s/.*list item '[^']*=\(.*\)'.*/\1/")
-		[ -n "$mac" ] && [ -n "$xname" ] || continue
-		[ "$mac" = "$cur" ] && continue
-		# 名字比对（忽略大小写）
-		if echo "$xname" | tr 'A-Z' 'a-z' | grep -qF "$lname"; then
-			state_has "$mac" && echo "$mac" && return 0
+			m = tolower(a[1])
+			if (m != "" && m != CUR && a[2] == NAME) print m
+		}' "$CONFFILE" 2>/dev/null); do
+		[ -n "$mac" ] || continue
+		if state_has "$mac"; then
+			echo "$mac"
+			return 0
 		fi
-	done < "$CONFFILE"
+	done
+	return 0
 }
 
+# 同一别名下另一条 MAC 刚在 group_window 内下线 → 视为同一台设备换了 MAC，不推「新设备上线」
+# $1=mac（小写） $2=显示名 $3=now
+group_rotated() {
+	local cur="$1" name="$2" now="$3" mac ld w
+	[ -n "$name" ] || return 1
+	w=$(group_window)
+	[ "$w" -gt 0 ] || return 1
+	[ -f "$CONFFILE" ] || return 1
+	for mac in $(awk -F"'" -v CUR="$cur" -v NAME="$name" '
+		/^[[:space:]]*list item/ {
+			split($2, a, "=")
+			m = tolower(a[1])
+			if (m != "" && m != CUR && a[2] == NAME) print m
+		}' "$CONFFILE" 2>/dev/null); do
+		[ -n "$mac" ] || continue
+		state_has "$mac" && return 1
+		ld=$(hist_get "$mac" 4)
+		case "$ld" in ''|*[!0-9]*) continue ;; esac
+		[ $((now - ld)) -le "$w" ] && return 0
+	done
+	return 1
+}
+
+# 已过宽限的挂起项真正判下线（调用方必须已持锁）
+# 只服务无线：有线的在线列表是及时的，判定在 judge_lan()/_do_check 里直接完成。
+# 返回一行 "名称<TAB>时长<TAB>ip<TAB>原因<TAB>mac" 表示需要推送（是否真推由调用方过闸门）。
 commit_pending_locked() {
-	local mac ts since ip xname dur now name hm qm n_now reason gs rt cap pingcap
+	local mac ts since ip xname dur now name hm qm reason gs rt pingcap
 
 	mac="$1"
 	ts=$(pend_ts "$mac")
@@ -554,27 +915,34 @@ commit_pending_locked() {
 	pend_del "$mac"
 	probe_del "$mac"
 	tomb_add "$mac" "$now" "$reason" "$ip" "$xname" "$pingcap"
+	hist_mark_down "$mac" "$now"
 
 	qm=$(cfg quiet_minutes)
 	[ -n "$qm" ] || qm=0
 
 	# 同别名另一条 MAC 还在线（换链路，人没走）→ 不推，但仍记日志
-	if [ -n "$(alias_siblings_online "$mac" "$name")" ]; then
-		log "设备下线（${rt}，换链路不推）：${name} ${mac} 在线 ${hm}"
+	if [ -n "$(alias_group_online "$mac" "$name")" ]; then
+		log "设备下线（${rt}，同别名其它 MAC 仍在线，不推）：${name} ${mac} 在线 ${hm}"
 		return 0
 	fi
 
-	if [ "$(cfg notify_offline)" = "1" ] && [ "$dur" -ge $((qm * 60)) ]; then
-		# 推送由调用方（sweep_pending_locked）批量决定，这里只返回行内容
-		printf '%s\t%s\t%s\t%s\n' "$name" "$hm" "${ip:--}" "$reason"
+	if [ "$(cfg notify_offline)" != "1" ]; then
+		log "设备下线（${rt}）：${name} ${mac} 在线 ${hm}"
+		return 0
 	fi
 
+	if [ "$dur" -lt $((qm * 60)) ]; then
+		log "设备下线（${rt}）：${name} ${mac} 在线 ${hm}（短于 ${qm} 分钟，按设置不推）"
+		return 0
+	fi
+
+	printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$hm" "${ip:--}" "$reason" "$mac"
 	log "设备下线（${rt}）：${name} ${mac} 在线 ${hm}"
 }
 
 sweep_pending_locked() {
 	[ -f "$PEND" ] || return 0
-	local m row name hm ip reason all_rows="" all_seen="" rtmp="$RUNDIR/msg_sweep.tmp"
+	local m row name hm ip reason mac all_rows="" all_seen="" rtmp="$RUNDIR/msg_sweep.tmp"
 
 	: > "$rtmp"
 
@@ -591,18 +959,23 @@ sweep_pending_locked() {
 		hm=$(echo "$row" | cut -f2)
 		ip=$(echo "$row" | cut -f3)
 		reason=$(echo "$row" | cut -f4)
+		mac=$(echo "$row" | cut -f5)
+		if ! notify_allowed "$mac" down; then
+			log "同一设备 $(notify_cooldown) 秒内已推送过，本次下线仅记录：${name} ${mac}"
+			continue
+		fi
 		row_offline "$name" "$hm" "$ip" "$reason" >> "$rtmp"
 	done
 	[ -s "$rtmp" ] && all_rows=$(cat "$rtmp")
 	rm -f "$rtmp" 2>/dev/null
 
-	if [ -n "$all_rows" ]; then
-		if [ "$(cfg notify_offline)" = "1" ]; then
-			n_now=$(trim_num "$(wc -l < "$STATE")")
-			notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
-				"$(msg_offline "$n_now" "$all_rows" "")"
-		fi
+	if [ -n "$all_rows" ] && [ "$(cfg notify_offline)" = "1" ]; then
+		local n_now
+		n_now=$(trim_num "$(wc -l < "$STATE")")
+		notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
+			"$(msg_offline "$n_now" "$all_rows" "")"
 	fi
+	return 0
 }
 
 # ── 小米路由接口 ──────────────────────────────────────
@@ -752,8 +1125,12 @@ mi_devices() {
 
 # ── 推送（钉钉 markdown + Bark）── $1=标题 $2=正文 ────
 
-notify() {
-	local title="$1" body="$2" hook secret ts url sep sign kw payload resp burl
+notify() { # $1=标题 $2=正文 → 0=已发出（或无通道可发） 1=全部失败
+	local title="$1" body="$2" hook secret ts url sep sign kw payload resp burl ec msg
+	local try okflag tried
+
+	okflag=0
+	tried=0
 
 	if [ "$(cfg notify_dingtalk)" = "1" ]; then
 		hook=$(cfg dd_webhook)
@@ -761,6 +1138,7 @@ notify() {
 		kw=$(cfg dd_keyword)
 
 		if [ -n "$hook" ]; then
+			tried=1
 			case "$hook" in
 				*"?"*) sep="&" ;;
 				*) sep="?" ;;
@@ -782,18 +1160,47 @@ notify() {
 			payload=$(jq -nc --arg t "$(echo "$title" | sed 's/<font color=[^>]*>//g; s|</font>||g')" --arg x "$title" --arg c "$body" --arg f "> HWRT 旁路监控 · $(date '+%m-%d %H:%M')" \
 				'{msgtype:"markdown",markdown:{title:$t,text:("### "+$x+"\n\n"+$c+"\n\n"+$f)},at:{isAtAll:false}}')
 
-			resp=$(curl -s -m 12 -H "Content-Type: application/json" -d "$payload" "$url" 2>/dev/null)
-			log "钉钉推送 [$(echo "$resp" | jq -r '.errmsg // "无返回"' 2>/dev/null)] $title"
+			try=0
+			while :; do
+				resp=$(curl -s -m 12 -H "Content-Type: application/json" -d "$payload" "$url" 2>/dev/null)
+				ec=$(printf '%s' "$resp" | jq -r '.errcode // empty' 2>/dev/null)
+				msg=$(printf '%s' "$resp" | jq -r '.errmsg // empty' 2>/dev/null)
+				case "$ec" in
+					0)
+						log "钉钉推送 [ok] $title"
+						okflag=1
+						break
+						;;
+					'')
+						log "钉钉推送 [失败] 空返回/非 JSON（网络或超时），第 $((try + 1)) 次：$title"
+						;;
+					*)
+						log "钉钉推送 [失败] errcode=$ec ${msg}：$title"
+						;;
+				esac
+				try=$((try + 1))
+				[ "$try" -ge 2 ] && break
+				sleep 2
+			done
 		fi
 	fi
 
 	if [ "$(cfg notify_bark)" = "1" ]; then
 		burl=$(cfg bark_url)
 		if [ -n "$burl" ]; then
-			curl -s -m 12 -d "title=$title" --data-urlencode "body=$body" "$burl" >/dev/null 2>&1 &&
+			tried=1
+			if curl -s -m 12 -d "title=$title" --data-urlencode "body=$body" "$burl" >/dev/null 2>&1; then
 				log "Bark 推送完成 $title"
+				okflag=1
+			else
+				log "Bark 推送失败：$title"
+			fi
 		fi
 	fi
+
+	# 一个通道都没配（或配了但地址为空）：当作「无事可做」，别让上层当失败无限重试
+	[ "$tried" = "1" ] || return 0
+	[ "$okflag" = "1" ]
 }
 
 # ── 单次检测：上下线 + 在线时长 ────────────────────────
@@ -814,9 +1221,8 @@ cmd_check() {
 }
 
 _do_check() {
-	local gw user pass stok list now cur newstate
-	local m ip xname name since last dur hm qm ts
-	local online_msg offline_msg
+	local gw user pass stok list now cur newstate m ip xname name since last dur hm qm ts
+	local online_msg offline_msg flag1 evid rc c nmcip nmname
 
 	gw=$(cfg gw_ip)
 	user=$(cfg mi_user)
@@ -846,16 +1252,14 @@ _do_check() {
 
 	now=$(date +%s)
 	cur="$RUNDIR/cur.tsv"
-	# devicelist 的 4/5 列是「在线字段」「信号」，见 mi_devices
-	# 在线字段安全阀：整份列表里一台明确在线的都没有 → 该固件字段语义不可信，本轮整体当未知
-	local flag1
-	flag1=$(echo "$list" | awk -F'\t' '$4 == 1 { n++ } END { print n + 0 }')
-	[ "${flag1:-0}" -gt 0 ] 2>/dev/null || flag1=0
+	local flag1n
+	flag1n=$(echo "$list" | awk -F'\t' '$4 == 1 { n++ } END { print n + 0 }')
+	[ "${flag1n:-0}" -gt 0 ] 2>/dev/null || flag1n=0
+	flag1="$flag1n"
 
 	echo "$list" | awk -F'\t' -v uf="$([ "$flag1" -gt 0 ] && echo 1 || echo 0)" 'BEGIN{OFS="\t"} {
 		m = tolower($1)
 		if (m == "" || m == "-") next
-		# T0：列表明确说它离线，就不算在线（不再要求整行消失）
 		if (uf == 1 && $4 == 0) next
 		rs = $5
 		if (rs !~ /^-?[0-9]+$/) rs = ""
@@ -865,9 +1269,13 @@ _do_check() {
 	# probe.tsv / pres 里的过期项清掉，别让 /tmp 长草
 	[ -f "$PROBE" ] && [ "$(wc -l < "$PROBE")" -gt 200 ] && : > "$PROBE"
 
+	# 连接方式：列表里的新设备也要能立刻定性（有线和无线后面各走一套判定）
+	classify_all "$cur"
+
 	# 首次运行：只建基线，不推送
 	if [ ! -f "$STATE" ]; then
 		awk -v t="$now" 'BEGIN{OFS="\t"} { print $1, t, t, $2, $3, $4 }' "$cur" > "$STATE"
+		awk -F'\t' -v t="$now" 'BEGIN{OFS="\t"} { print $1, t, t, 0, 0, t, 0 }' "$cur" > "$HIST"
 		date +%s > "$RUNDIR/last_check"
 		log "首次运行：已记录 $(wc -l < "$STATE") 台在线设备作为基线（本轮不推送，之后的上线/下线才提醒）"
 		trim_log
@@ -880,54 +1288,73 @@ _do_check() {
 	: > "$RUNDIR/msg_online.tmp"
 	: > "$RUNDIR/msg_offline.tmp"
 
-	# 遍历当前在线设备：新出现=上线
+	# 遍历当前在线设备：在表里就刷新；不在表里要先有「真回来」的证据才入表
 	while IFS="$TAB" read -r m ip xname rssi; do
 		[ -n "$m" ] || continue
 		name=$(device_name "$m" "$xname")
 
-		# 刚判死、小米列表还挂着这一行（它自己不肯承认人走了）：不能当成新上线。
-		# 要有「真回来」的正证据才放行：
-		#   判死时能 ping 通 → 必须现在 ping 得通
-		#   判死时从没通过 ping（防火墙挡 ICMP）→ 只能看信号，信号回来了才算
-		# 两条都不满足就保持离线，等墓碑过期（10 分钟）自然重来，最多晚推一条上线，
-		# 绝不会出现「下线 → 又上线 → 又下线」来回刷屏。
-		tv=$(tomb_fresh "$m")
-		if [ -n "$tv" ]; then
-			if [ "$tv" = "1" ]; then
-				case "$ip" in ''|'-'|0.0.0.0) continue ;; esac
-				if ping -c 1 -W 1 "$ip" >/dev/null 2>&1; then
-					tomb_del "$m"
-					log "设备回来了：${name} ${m} ${ip}（此前判过下线，现已恢复响应）"
-				else
-					# 仍无响应：保持离线，本轮不把它写回在线表
-					continue
-				fi
-			else
-				case "$rssi" in
-					''|'-'|0|0.0) continue ;;   # 信号也没有 → 还没回来
-					*) tomb_del "$m"; log "设备回来了：${name} ${m} ${ip}（信号恢复）" ;;
-				esac
-			fi
-		fi
-
-		pend_del "$m"            # 对账时还看得到它，说明挂起的下线必须撤销
-		probe_mark_ok "$m" "$rssi"
 		if grep -q "^$m$TAB" "$STATE" 2>/dev/null; then
 			since=$(awk -F'\t' -v k="$m" '$1==k { print $2; exit }' "$STATE")
 			[ -n "$since" ] || since="$now"
+			# 「在列表里」对无线不是证据（列表滞后）：无线挂起只由探活的 A（ping 通）撤销
+			case "$(conn_get "$m" 2)" in
+				lan) pend_del "$m" ;;
+			esac
+			probe_mark_ok "$m" "$rssi"
 			printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$since" "$now" "$ip" "$xname" "$rssi" >> "$newstate"
-		else
-			printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$now" "$now" "$ip" "$xname" "$rssi" >> "$newstate"
-			if [ "$(cfg notify_online)" = "1" ]; then
-				# 直接追加到文件：$(...) 会吃掉行尾换行，多条设备会挤成一行
-				row_online "$name" "$ip" "$m" >> "$RUNDIR/msg_online.tmp"
-			fi
-			log "设备上线：${name} ${m} ${ip}"
+			continue
 		fi
+
+		# 证据：ping 通过最硬；其次有线（列表即事实）；无线要求实时信号且高于阈值
+		evid=""
+		case "$ip" in
+			''|'-'|0.0.0.0) ;;
+			*) ping -c 1 -W 1 "$ip" >/dev/null 2>&1 && evid=ping ;;
+		esac
+
+		if [ -z "$evid" ]; then
+			case "$(conn_get "$m" 2)" in
+				lan) evid=list ;;
+				*) case "$rssi" in ''|'-'|0|0.0) ;; *) evid=rssi ;; esac ;;
+			esac
+		fi
+
+		rc=2
+		[ -n "$evid" ] && { state_admit "$m" "$evid" "$ip" "$xname" "$rssi"; rc=$?; }
+
+		case "$rc" in
+			0)
+				tomb_del "$m"
+				pend_del "$m"
+				probe_mark_ok "$m" "$rssi"
+				[ -n "$(state_get "$m" 2)" ] && printf "%s\t%s\t%s\t%s\t%s\t%s\n" \
+					"$m" "$(state_get "$m" 2)" "$now" "$ip" "$xname" "$rssi" >> "$newstate"
+				if [ "$(cfg notify_online)" = "1" ]; then
+					if notify_allowed "$m" up; then
+						row_online "$name" "$ip" "$m" >> "$RUNDIR/msg_online.tmp"
+					else
+						log "上线推送被抑制（冷却中）：${name} ${m}"
+					fi
+				fi
+				log "设备上线（${evid}）：${name} ${m} ${ip}"
+				;;
+			1)
+				tomb_del "$m"
+				pend_del "$m"
+				probe_mark_ok "$m" "$rssi"
+				[ -n "$(state_get "$m" 2)" ] && printf "%s\t%s\t%s\t%s\t%s\t%s\n" \
+					"$m" "$(state_get "$m" 2)" "$now" "$ip" "$xname" "$rssi" >> "$newstate"
+				log "设备恢复在线（抖动窗口内，不推送）：${name} ${m} ${ip}"
+				;;
+			*)
+				log_throttled "evid:$m" 1800 && \
+					log "设备仍在列表但证据不足，保持离线：${name} ${m} ${ip:-?}"
+				;;
+		esac
 	done < "$cur"
 	[ -s "$RUNDIR/msg_online.tmp" ] && online_msg=$(cat "$RUNDIR/msg_online.tmp")
 
-	# 遍历上一轮设备：本轮不在=下线，算在线时长
+	# 遍历上一轮设备：本轮不在 → 有线和无线分开处理
 	offline_msg=""
 	qm=$(cfg quiet_minutes)
 	[ -n "$qm" ] || qm=0
@@ -936,24 +1363,45 @@ _do_check() {
 		[ -n "$m" ] || continue
 		grep -q "^$m$TAB" "$cur" 2>/dev/null && continue
 
-		# 事件路径刚报了断开、还在宽限期内：这里不许抢判下线，原样保留状态，
-		# 让宽限到点的 event_commit 去判（期间回连就自动撤销）。
-		# 以前对账不看挂起，一次十几秒的掉线会被推成「下线 + 上线」两条。
+		# 事件路径刚报了断开、还在宽限期内：不许抢判下线
 		ts=$(pend_ts "$m")
 		if [ -n "$ts" ] && [ $((now - ts)) -lt "$(pend_grace "$(pend_reason "$m")")" ]; then
 			printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$since" "$last" "$ip" "$xname" "$rssi" >> "$newstate"
 			continue
 		fi
 
+		name=$(device_name "$m" "$xname")
+		c=$(conn_get "$m" 2)
 		dur=$((last - since))
 		[ "$dur" -ge 0 ] 2>/dev/null || dur=0
-		name=$(device_name "$m" "$xname")
 		hm=$(human_dur "$dur")
-		if [ "$(cfg notify_offline)" = "1" ] && [ "$dur" -ge $((qm * 60)) ]; then
-			row_offline "$name" "$hm" "$ip" GONE >> "$RUNDIR/msg_offline.tmp"
-		fi
-		log "设备下线：${name} ${m} 在线 ${hm}"
-		probe_del "$m"
+
+		case "$c" in
+			lan)
+				# 有线：小米的在线列表是及时的，不在列表就是离网，一拍即判
+				probe_del "$m"
+				tomb_add "$m" "$now" "LAN_GONE" "$ip" "$xname" "0"
+				hist_mark_down "$m" "$now"
+				if [ "$(cfg notify_offline)" = "1" ] && notify_allowed "$m" down; then
+					row_offline "$name" "$hm" "$ip" "LAN_GONE" >> "$RUNDIR/msg_offline.tmp"
+				fi
+				log "设备下线（有线 · 网线断开/不在列表）：${name} ${m} 在线 ${hm}"
+				;;
+			*)
+				if [ "$(probe_on)" = "1" ]; then
+					# 无线：列表有十几分钟延迟，不能拿「不在列表」判死，交给探活（信号 + ping）
+					printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$m" "$since" "$last" "$ip" "$xname" "$rssi" >> "$newstate"
+					continue
+				fi
+				probe_del "$m"
+				tomb_add "$m" "$now" "GONE" "$ip" "$xname" "0"
+				hist_mark_down "$m" "$now"
+				if [ "$(cfg notify_offline)" = "1" ] && [ "$dur" -ge $((qm * 60)) ] && notify_allowed "$m" down; then
+					row_offline "$name" "$hm" "$ip" "GONE" >> "$RUNDIR/msg_offline.tmp"
+				fi
+				log "设备下线（探活关闭，按列表判定）：${name} ${m} 在线 ${hm}"
+				;;
+		esac
 	done < "$STATE"
 	[ -s "$RUNDIR/msg_offline.tmp" ] && offline_msg=$(cat "$RUNDIR/msg_offline.tmp")
 
@@ -985,7 +1433,7 @@ _do_check() {
 
 cmd_digest() {
 	local now n m since last ip xname dur name dd dr
-	local cpu ld mem mtp tp up l1 l2 l3
+	local cpu ld mem mtp tp up l1 l2 l3 rc
 	local dev_tmp rt_tmp out_tmp
 
 	now=$(date +%s)
@@ -1081,7 +1529,9 @@ EOF
 
 	notify "$(cize "$(color_of font_title '#6A65FF')" "每日汇总 · $(date '+%m-%d %H:%M')")" \
 		"$(cat "$out_tmp")"
-	log "已推送每日汇总（设备 ${n} 台）"
+	rc=$?
+	[ "$rc" = "0" ] && log "已推送每日汇总（设备 ${n} 台）"
+	[ "$rc" = "0" ] || log "每日汇总推送失败（设备 ${n} 台），下一拍重试"
 
 	rm -f "$dev_tmp" "$rt_tmp" "$out_tmp" 2>/dev/null
 }
@@ -1112,7 +1562,10 @@ maybe_digest() {
 	[ -f "$DIGEST_MARK" ] && [ "$(cat "$DIGEST_MARK")" = "$td" ] && return 0
 	echo "$td" > "$DIGEST_MARK"
 
-	cmd_digest
+	if ! cmd_digest; then
+		rm -f "$DIGEST_MARK" 2>/dev/null
+		log "汇总未发出，已清掉今日标记，下一拍重试"
+	fi
 }
 
 # ── MAC 合法性 ───────────────────────────────────────
@@ -1172,7 +1625,7 @@ try_mi_ip() { # $1=mac $2=default_ip $3=gw $4=user $5=pass
 
 
 cmd_event() {
-	local mac action ip xname iface ev now grace ts name n_now
+	local mac action ip xname iface ev now grace ts name n_now rc why
 
 	mac=$(echo "${1:-}" | tr 'A-Z' 'a-z')
 	action=$(echo "${2:-}" | tr 'a-z' 'A-Z')
@@ -1198,13 +1651,13 @@ cmd_event() {
 		return 0
 	fi
 
-	# 回连事件必须先撤销挂起，再扫挂起表。
-	# 反过来的话，宽限设成 0 秒时这一拍会先把「下线」推出去，
-	# 紧接着又因为 ASSOC 推一条「上线」，白刷两条。
+	# Wi-Fi 事件只可能来自无线终端：顺手把连接方式钉成无线（并记进「收过事件」名单）
+	event_seen_add "$mac" "$now"
+	conn_set "$mac" wlan event
+
 	if [ "$action" = "ASSOC" ] || [ "$action" = "AUTHORIZE" ]; then
 		ts=$(pend_ts "$mac")
 		if [ -n "$ts" ]; then
-			local why
 			why=$(pend_reason "$mac")
 			pend_del "$mac"
 			probe_set "$mac" 0 1 "$now" 0 ok ""
@@ -1213,6 +1666,36 @@ cmd_event() {
 			lock_release
 			return 0
 		fi
+
+		# 已经在表里（多是 ASSOC 之后紧跟的 AUTHORIZE）：只刷新时间，不重复推
+		if state_has "$mac"; then
+			state_upsert "$mac" "$(state_get "$mac" 2)" "$now" "$ip" "$xname"
+			printf '%s\t%s\t%s\t%s\n' "$now" "$mac" "$action" "$iface" > "$RUNDIR/last_event"
+			lock_release
+			return 0
+		fi
+
+		if [ -z "$ip" ] || [ "$ip" = "-" ]; then
+			ip=$(try_mi_ip "$mac" "" "$(cfg gw_ip)" "$(cfg mi_user)" "$(cfg mi_password)")
+		fi
+
+		tomb_del "$mac"
+		state_admit "$mac" event "$ip" "$xname" ""
+		rc=$?
+		name=$(device_name "$mac" "$xname")
+		printf '%s\t%s\t%s\t%s\n' "$now" "$mac" "$action" "$iface" > "$RUNDIR/last_event"
+		if [ "$rc" = "0" ] && [ "$(cfg notify_online)" = "1" ]; then
+			if notify_allowed "$mac" up; then
+				n_now=$(trim_num "$(wc -l < "$STATE")")
+				notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
+					"$(msg_online "$n_now" "$(row_online "$name" "$ip" "$mac")" " · 事件实时")"
+			else
+				log "上线推送被抑制（冷却中）：${name} ${mac}"
+			fi
+		fi
+		log "设备上线（事件）：${name} ${mac} ${ip:-?}${iface:+ }${iface}"
+		lock_release
+		return 0
 	fi
 
 	sweep_pending_locked
@@ -1221,63 +1704,10 @@ cmd_event() {
 	printf '%s\t%s\t%s\t%s\n' "$now" "$mac" "$action" "$iface" > "$RUNDIR/last_event"
 
 	case "$action" in
-		ASSOC|AUTHORIZE)
-			# 已经在表里（多是 ASSOC 之后紧跟的 AUTHORIZE）：只刷新时间，不重复推
-			if state_has "$mac"; then
-				state_upsert "$mac" "$(state_get "$mac" 2)" "$now" "$ip" "$xname"
-				lock_release
-				return 0
-			fi
-
-			if [ -z "$ip" ] || [ "$ip" = "-" ]; then
-				ip=$(try_mi_ip "$mac" "" "$(cfg gw_ip)" "$(cfg mi_user)" "$(cfg mi_password)")
-			fi
-			state_upsert "$mac" "$now" "$now" "$ip" "$xname"
-			# 它可能还挂在墓碑里（之前判过下线）：事件已经证明回来了，立刻清掉，
-			# 否则探活下一拍会再判一次「恢复在线」，同一台设备推两条上线
-			tomb_del "$mac"
-			name=$(device_name "$mac" "$xname")
-
-			tv=$(grep -F "$mac$TAB" "$TYPES" 2>/dev/null | cut -f2)
-						# 同别名另一条 MAC 已在线（换链路回来）→ 不重复推上线
-			if [ -n "$(alias_siblings_online "$mac" "$name")" ]; then
-				log "设备换链路：${name} ${mac} 上线，同设备其它 MAC 已在线，不重复推"
-			elif [ "$(cfg notify_online)" = "1" ]; then
-				n_now=$(trim_num "$(wc -l < "$STATE")")
-				notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
-					"$(msg_online "$n_now" "$(row_online "$name" "$ip" "$mac")" " · 事件实时")"
-			fi
-
-			log "设备上线（事件）：${name} ${mac} ${ip:-?}${iface:+ }${iface}"
-			;;
-
 		DISASSOC)
 			if state_has "$mac"; then
-				tv=$(grep -F "$mac$TAB" "$TYPES" 2>/dev/null | cut -f2)
-				if [ "$tv" = "line" ]; then
-					local reason="DISASSOC"
-					ts=$(date +%s)
-					since=$(state_get "$mac" 2)
-					ip=$(state_get "$mac" 4)
-					xname=$(state_get "$mac" 5)
-					name=$(device_name "$mac" "$xname")
-					dur=$((ts - since))
-					[ "$dur" -ge 0 ] 2>/dev/null || dur=0
-					state_del "$mac"
-					probe_del "$mac"
-					tomb_add "$mac" "$ts" "DISASSOC" "$ip" "$xname" "0"
-					if [ "$(cfg notify_offline)" = "1" ]; then
-						n_now=$(trim_num "$(wc -l < "$STATE")")
-						notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
-							"$(msg_offline "$n_now" "$(row_offline "$name" "$(human_dur "$dur")" "$ip" "DISASSOC")" "")"
-					fi
-					log "设备下线（有线，事件实时）：${name} ${mac}${iface:+ }${iface}"
-				else
-					pend_set "$mac" "$now" "$(state_get "$mac" 4)" "$(state_get "$mac" 5)" DISASSOC
-					log "事件：${mac} 断开（${ev:--}），${grace} 秒内回连则不报下线"
-				fi
-				# 宽限期到了还没回来才真正判下线；后台跑，绝不阻塞 iwevent
-				( sleep "$grace"; /usr/bin/mi-device-monitor event_commit "$mac" ) >/dev/null 2>&1 &
+				pend_set "$mac" "$now" "$(state_get "$mac" 4)" "$(state_get "$mac" 5)" DISASSOC
+				log "事件：${mac} 断开（${ev:--}），$(pend_grace DISASSOC) 秒内回连则不报下线"
 			else
 				log "事件：${mac} 断开，但不在在线表内，忽略（${ev:-}）"
 			fi
@@ -1304,7 +1734,7 @@ cmd_event() {
 
 # 只处理一个 MAC 的挂起项（到点由上面的 sleeper 调用，也可手工跑）
 cmd_event_commit() {
-	local mac row name hm ip reason
+	local mac row name hm ip reason mac2
 
 	mac=$(echo "${1:-}" | tr 'A-Z' 'a-z')
 	[ -n "$mac" ] || return 0
@@ -1316,9 +1746,14 @@ cmd_event_commit() {
 		hm=$(echo "$row" | cut -f2)
 		ip=$(echo "$row" | cut -f3)
 		reason=$(echo "$row" | cut -f4)
-		n_now=$(trim_num "$(wc -l < "$STATE")")
-		notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
-			"$(msg_offline "$n_now" "$(row_offline "$name" "$hm" "$ip" "$reason")" "")"
+		mac2=$(echo "$row" | cut -f5)
+		if notify_allowed "$mac2" down; then
+			n_now=$(trim_num "$(wc -l < "$STATE")")
+			notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
+				"$(msg_offline "$n_now" "$(row_offline "$name" "$hm" "$ip" "$reason")" "")"
+		else
+			log "下线推送被抑制（冷却中）：${name} ${mac2}"
+		fi
 	fi
 	lock_release
 	return 0
@@ -1364,6 +1799,7 @@ merge_rssi() {
 
 cmd_probe_tick() {
 	local gw user pass stok list now n i revived m name ip xname n_now rs state_sig apply_sig
+	local rs_live uf cap lp typ a b c d e ff g h ev nrc nm nip nxname nrs n_name rot lan_off
 
 	[ "$(cfg enabled)" = "1" ] || return 0
 	[ "$(probe_on)" = "1" ] || return 0
@@ -1386,28 +1822,25 @@ cmd_probe_tick() {
 	# 修改 STATE 后，旧快照把事件结果覆盖回去。
 	state_sig=$(cksum "$STATE" 2>/dev/null)
 
-	# 1) 列表里「算在线」的 MAC（T0：固件明确说离线的不算）
-	# 墓碑里的设备也不算在线：小米自己还挂着，我们这边已经判死了
-	local uf
+	# 1) 列表里「算在线」的 MAC（固件明确说离线的不算；墓碑里的不算）
+	#    例外是有线：有线只看及时列表，墓碑不该把它挡在外面，否则拔插网线要等 30 分钟。
 	tomb_prune
 	[ -f "$TOMB" ] || : > "$TOMB"
 	printf '%s\n' "$list" | merge_rssi > "$RUNDIR/raw.tsv"
 	uf=$(awk -F'\t' '$4 == 1 { n++ } END { print (n + 0 > 0) ? 1 : 0 }' "$RUNDIR/raw.tsv")
-	awk -F'\t' -v uf="$uf" -v TB="$TOMB" 'BEGIN{OFS="\t"}
+	awk -F'\t' -v uf="$uf" -v TB="$TOMB" -v C="$CONN" 'BEGIN{OFS="\t"}
+		FILENAME == C { if ($1 != "" && $2 == "lan") lan[$1] = 1; next }
 		FILENAME == TB { if ($1 != "") dead[$1] = 1; next }
 		{
 			m = tolower($1)
 			if (m == "") next
-			if (m in dead) next
+			if ((m in dead) && !(m in lan)) next
 			if (uf == 1 && $4 == 0) next
 			rs = $5; if (rs !~ /^-?[0-9]+$/) rs = ""
 			print m, rs
-		}' "$TOMB" "$RUNDIR/raw.tsv" > "$RUNDIR/alive.tsv"
+		}' "$CONN" "$TOMB" "$RUNDIR/raw.tsv" > "$RUNDIR/alive.tsv"
 
-	# 1.5) 实时 RSSI 证据：哪些设备这一拍真的在 hostapd 上报（90 秒内）。
-	# 小米列表里的 rssi 会滞留十几分钟，不能当「人还在」的证据；
-	# 但也不能把「列表给了个旧值」直接当人走 —— 所以只有在实时通道本身活着
-	# （至少一台在报）、且这台以前确实报过实时 rssi 时，才拿它判死。
+	# 1.5) 实时 RSSI 证据：这一拍 hostapd 真的在报谁（窗口 = probe_win_sec）
 	awk -F'\t' -v now="$now" -v W="$(probe_win_sec)" '$3 ~ /^[0-9]+$/ && (now - $3) <= W && $1 != "" { print tolower($1) }' \
 		"$RSSI" 2>/dev/null | sort -u > "$RUNDIR/fresh.tsv" 2>/dev/null || : > "$RUNDIR/fresh.tsv"
 	[ -f "$RUNDIR/fresh.tsv" ] || : > "$RUNDIR/fresh.tsv"
@@ -1415,35 +1848,52 @@ cmd_probe_tick() {
 	sort -u "$RUNDIR/fresh_ever.tsv" > "$RUNDIR/fresh_ever.new" 2>/dev/null \
 		&& mv "$RUNDIR/fresh_ever.new" "$RUNDIR/fresh_ever.tsv"
 	[ -f "$RUNDIR/fresh_ever.tsv" ] || : > "$RUNDIR/fresh_ever.tsv"
-	[ -f "$TYPES" ] || : > "$TYPES"
 
-	local rs_live
-	rs_live=$(wc -l < "$RUNDIR/fresh.tsv" 2>/dev/null | tr -d ' ')
-	case "$rs_live" in ''|*[!0-9]*) rs_live=0 ;; esac
+	# 2) 连接方式：每拍重算（列表里新出现的设备立刻定性）
+	classify_all "$RUNDIR/alive.tsv"
+	awk -F'\t' '$2 == "lan" { print $1 }' "$CONN" > "$RUNDIR/lan_macs.tsv" 2>/dev/null
+	[ -f "$RUNDIR/lan_macs.tsv" ] || : > "$RUNDIR/lan_macs.tsv"
 
-	# 2) 并发 ping（结果写 pres.tsv，与对账互不干扰）
-	# 跳过名单里的设备不 ping；同时把名单存成文件，判定 awk 也要放过它们，
-	# 否则「没 ping 过」会被当成失败，反而把它们判死。
+	# 3) 并发 ping：只打无线（有线的列表是及时的，不需要 ping），
+	#    按「上次 ping 最久优先」轮转，probe_cap 只做分批，绝不因为超上限而永远不判。
 	mkdir -p "$PRES" 2>/dev/null
 	: > "$RUNDIR/pres.tsv"
 	: > "$RUNDIR/skip.tsv"
-	n=0
+	: > "$RUNDIR/ping_cand.tsv"
 	while IFS="$TAB" read -r m since last ip xname rs; do
 		[ -n "$m" ] || continue
+		grep -qxF "$m" "$RUNDIR/lan_macs.tsv" 2>/dev/null && continue
 		if probe_skip_has "$m"; then
 			printf '%s\n' "$m" >> "$RUNDIR/skip.tsv"
 			continue
 		fi
 		case "$ip" in ''|'-'|0.0.0.0) continue ;; esac
-		n=$((n + 1))
-		[ "$n" -le 24 ] || break
+		lp=$(awk -F'\t' -v k="$m" '$1==k { print $2; exit }' "$RUNDIR/ping_last.tsv" 2>/dev/null)
+		case "$lp" in ''|*[!0-9]*) lp=0 ;; esac
+		printf '%s\t%s\t%s\t%s\n' "$lp" "$m" "$ip" "$now" >> "$RUNDIR/ping_cand.tsv"
+	done < "$STATE"
+
+	cap=$(probe_cap)
+	sort -n "$RUNDIR/ping_cand.tsv" 2>/dev/null | head -n "$cap" > "$RUNDIR/ping_sel.tsv" 2>/dev/null
+	: > "$RUNDIR/ping_next.tsv"
+	while IFS="$TAB" read -r lp m ip _t; do
+		[ -n "$m" ] || continue
+		printf '%s\t%s\n' "$m" "$now" >> "$RUNDIR/ping_next.tsv"
 		( ping -c 1 -W 1 "$ip" >/dev/null 2>&1 \
 			&& printf '%s\t1\n' "$m" || printf '%s\t0\n' "$m" ) >> "$RUNDIR/pres.tsv" &
-	done < "$STATE"
+	done < "$RUNDIR/ping_sel.tsv"
 	wait
 
-	# 3) 小米侧上报的活名单并进来（本机 ping 先到先得；用 FILENAME 判断，不然 pres.tsv 为空时会把整份名单吞掉）
-	# 注意必须写到另一个文件再换回来：直接 >> 自己会被 awk 边读边写，结果未定义
+	if [ -s "$RUNDIR/ping_next.tsv" ]; then
+		awk -F'\t' -v OFS='\t' '
+			FILENAME == ARGV[1] { nx[$1] = $2; next }
+			{ if ($1 in nx) next; print }
+			END { for (k in nx) print k, nx[k] }
+		' "$RUNDIR/ping_next.tsv" "$RUNDIR/ping_last.tsv" > "$RUNDIR/ping_last.new" 2>/dev/null \
+			&& mv "$RUNDIR/ping_last.new" "$RUNDIR/ping_last.tsv"
+	fi
+
+	# 4) 小米侧上报的活名单并进来（本机 ping 先到先得）
 	if arp_fresh && [ -s "$RUNDIR/pres_arp.tsv" ]; then
 		awk -F'\t' -v P="$RUNDIR/pres.tsv" 'BEGIN{OFS="\t"}
 			FILENAME == P { have[$1] = 1; print; next }
@@ -1452,7 +1902,7 @@ cmd_probe_tick() {
 			&& mv "$RUNDIR/pres.merged" "$RUNDIR/pres.tsv"
 	fi
 
-	# 4) 墓碑里的设备：真回来了就复活（它已经不在 STATE 里，不会被上面的循环 ping 到）
+	# 5) 墓碑里的设备：真回来了就复活（要有强证据）
 	tomb_prune
 	revived=""
 	if [ -s "$TOMB" ]; then
@@ -1467,9 +1917,8 @@ cmd_probe_tick() {
 				( ping -c 2 -W 1 "$ip" >/dev/null 2>&1 \
 					&& printf '%s\t1\n' "$m" || printf '%s\t0\n' "$m" ) >> "$RUNDIR/pres_tomb.tsv" &
 			else
-				# 从没通过 ping 的设备（旁路由二层隔离时全都是这种）：ping 靠不住，
-				# 改看信号 —— 小米还挂着这行但信号是 0，说明人没回来；
-				# 信号有值了才是真回来。固件压根不给信号的，交给对账去判（最多晚一个周期）。
+				# 从没 ping 通过（旁路由二层隔离时全是这种）：改看信号，
+				# 信号有值且高于阈值才算回来，纯列表残留不算
 				rs=$(awk -F'\t' -v k="$m" '$1 == k { print $5; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
 				case "$rs" in
 					''|'-'|0|0.0) continue ;;
@@ -1482,101 +1931,14 @@ cmd_probe_tick() {
 		rm -f "$RUNDIR/pres_tomb.tsv" 2>/dev/null
 	fi
 
-	# 5) 一次 awk 出计划：S=新状态行 / A=撤销挂起 / D=判死 / U=探活记账
-	# （三个输入文件都必须存在，awk 打不开会直接报错退出）
+	# 6) 两套判定各跑一遍：有线看列表、无线看信号 + ping
 	[ -f "$RUNDIR/pres.tsv" ] || : > "$RUNDIR/pres.tsv"
 	[ -f "$PROBE" ] || : > "$PROBE"
-
-	# 信号字段安全阀：整份列表一台有信号值的都没有 → 这固件不给信号，
-	# 那就绝不许用「信号没了」当判据，否则全屋设备会被一起判死。
-	local rs_ok
-	rs_ok=$(awk -F'\t' '$5 ~ /^-?[0-9]+$/ && $5 + 0 != 0 { print 1; exit }' "$RUNDIR/raw.tsv")
-	[ -n "$rs_ok" ] || rs_ok=0
-
-	awk -F'\t' -v A="$RUNDIR/alive.tsv" -v P="$RUNDIR/pres.tsv" -v B="$PROBE" -v K="$RUNDIR/skip.tsv" \
-		-v RF="$RUNDIR/fresh.tsv" -v FE="$RUNDIR/fresh_ever.tsv" -v TY="$TYPES" -v RSLIVE="$rs_live" \
-		-v now="$now" -v FA="$(probe_fail)" -v RSOK="$rs_ok" -v THR="$(rssi_thresh)" 'BEGIN{OFS="\t"}
-		FILENAME == A { al[$1] = $2; next }
-		FILENAME == P { pg[$1] = $2 + 0; next }
-		FILENAME == B { f[$1] = $2 + 0; o[$1] = $3 + 0; t[$1] = $4 + 0; mi[$1] = $5 + 0; seen[$1] = $8 + 0; next }
-		FILENAME == K { skip[$1] = 1; next }
-		FILENAME == RF { rf[$1] = 1; next }
-		FILENAME == FE { fever[$1] = 1; next }
-		FILENAME == TY { if ($2 == "line") wired[$1] = 1; next }
-		{
-			m = $1
-			if (m == "") next
-			alive = (m in al)
-			pgok = (m in pg) ? pg[m] : -1
-			was = (m in o) ? o[m] : 0
-			fn = (m in f) ? f[m] : 0
-			miss = (m in mi) ? mi[m] : 0
-			ok_t = (m in t) ? t[m] : 0
-			saw = (m in seen) ? seen[m] : 0
-			last = $3
-			rs = alive ? al[m] : $6
-			# 信号还在 = 人一定还连着。手机深度休眠时 ping 不通，但信号不会消失，
-			# 所以「ping 不通」单独绝不能判死，必须再叠一条「信号也没了」。
-			# 还得这台设备以前真的报过信号（有线/IoT 报不出信号，不能当证据）。
-			rsv = (rs ~ /^-?[0-9]+$/ && rs + 0 != 0) ? 1 : 0
-			if (rsv == 1) saw = 1
-
-			# 实时信号证据：这一拍在 fresh 名单里 = hostapd 明确还在报它。
-			# 以前报过（fever）但现在不报了、且实时通道活着（RSLIVE=1）
-			# => 小米列表那个 rssi 只是旧缓存，人其实已经走了。
-			rf = (m in rf) ? 1 : 0
-
-			# 信号阈值：小米 rssi 有十几分钟延迟，等到它变成 0 往往人已经走远很久。
-			# 所以「信号弱于阈值」也当作信号失效的证据（THR=0 表示关闭这条）。
-			rss_weak = (rsv == 1 && THR < 0 && (rs + 0) <= THR) ? 1 : 0
-
-			sig_gone = (rsv == 0) ? 1 : (rss_weak ? 1 : ((RSLIVE == 1 && rf == 0 && (m in fever)) ? 1 : 0))
-
-			verdict = ""
-			stt = "ok"
-
-			if (!alive) {
-				# 小米列表会延迟消失：列表刚没了时，仍要用 STATE 里最后一次 RSSI
-				# + 本轮明确 ping 失败来判「信号弱」，不能直接绕过阈值走 GONE。
-				# 这样 RSSI 延迟不会把「信号弱 + ping 不通」拖到十几分钟后。
-				if (!(m in wired) && pgok == 0 && RSOK == 1 && saw == 1 && rss_weak) {
-					fn = fn + 1
-					miss = 0
-					if (fn >= FA) verdict = "WEAK"
-					else stt = "weak"
-				} else {
-					# 小米自己的列表里没有它：有线设备一拍即判，无线等两拍稳一下
-					miss = miss + 1
-					fn = 0
-					if ((m in wired) ? (miss >= 1) : (miss >= 2)) verdict = "GONE"
-					else stt = "wan"
-				}
-			} else {
-				miss = 0
-				if (pgok == 1) {
-					fn = 0; was = 1; ok_t = now; last = now
-				} else if (m in skip) {
-					# 用户点名不探活（休眠就断网的手机/手表）：只信列表
-					fn = 0; last = now
-				} else if (pgok == 0 && RSOK == 1 && saw == 1 && sig_gone == 1) {
-					# 无线的、信号没了、而且这一拍确实 ping 了且不通 → 「人走远了」。
-					# 必须是明确 ping 失败（pgok==0）；没 IP / 超出并发上限没 ping 的
-					# 一律不算，宁可慢一拍也不拿单条证据判死。
-					fn = fn + 1
-					if (fn >= FA) verdict = rss_weak ? "WEAK" : "SILENT"
-					else stt = "weak"
-				} else {
-					# 信号在（哪怕 ping 不通，就是休眠）；或它本来就报不出信号
-					fn = 0; last = now
-				}
-			}
-
-			print "S", m, $2, last, $4, $5, rs
-			if (verdict != "") print "D", m, verdict
-			else if (alive)      print "A", m
-			print "U", m, fn, was, ok_t, miss, stt, rs, saw
-		}' "$RUNDIR/alive.tsv" "$RUNDIR/pres.tsv" "$PROBE" "$RUNDIR/skip.tsv" \
-		   "$RUNDIR/fresh.tsv" "$RUNDIR/fresh_ever.tsv" "$TYPES" "$STATE" > "$RUNDIR/plan.tsv"
+	[ -f "$RUNDIR/fresh.tsv" ] || : > "$RUNDIR/fresh.tsv"
+	plan_lan > "$RUNDIR/plan_lan.tsv" 2>/dev/null
+	plan_wlan > "$RUNDIR/plan_wlan.tsv" 2>/dev/null
+	cat "$RUNDIR/plan_lan.tsv" "$RUNDIR/plan_wlan.tsv" > "$RUNDIR/plan.tsv" 2>/dev/null
+	rm -f "$RUNDIR/plan_lan.tsv" "$RUNDIR/plan_wlan.tsv" 2>/dev/null
 
 	[ -s "$RUNDIR/plan.tsv" ] || return 0
 
@@ -1590,6 +1952,8 @@ cmd_probe_tick() {
 
 	: > "$RUNDIR/new.tsv"
 	: > "$RUNDIR/probe.new"
+	lan_off="$RUNDIR/msg_lan_off.tmp"
+	: > "$lan_off"
 
 	while IFS="$TAB" read -r typ a b c d e ff g h; do
 		case "$typ" in
@@ -1597,10 +1961,28 @@ cmd_probe_tick() {
 			A) pend_del "$a" ;;
 			U) printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$a" "$b" "$c" "$d" "$e" "$ff" "$g" "$h" >> "$RUNDIR/probe.new" ;;
 			D)
-				if [ -z "$(pend_ts "$a")" ]; then
-					pend_set "$a" "$now" "$(state_get "$a" 4)" "$(state_get "$a" 5)" "$b"
-					log "探活判定（$(reason_text "$b")）：$(device_name "$a" "$(state_get "$a" 5)") ${a}，$(pend_grace "$b") 秒后仍无回应才推送"
-				fi
+				case "$b" in
+					LAN_GONE)
+						# 有线：立刻判死，不等宽限（列表及时）
+						_dur=$(( now - $(state_get "$a" 2) ))
+						[ "$_dur" -ge 0 ] 2>/dev/null || _dur=0
+						_xn=$(state_get "$a" 5)
+						_ip=$(state_get "$a" 4)
+						_nm=$(device_name "$a" "$_xn")
+						_hm=$(human_dur "$_dur")
+						tomb_add "$a" "$now" "LAN_GONE" "$_ip" "$_xn" "0"
+						hist_mark_down "$a" "$now"
+						probe_del "$a"
+						printf '%s\t%s\t%s\t%s\n' "$_nm" "$_hm" "${_ip:--}" "$a" >> "$lan_off"
+						log "设备下线（有线 · 网线断开/不在列表）：${_nm} ${a} 在线 ${_hm}"
+						;;
+					*)
+						if [ -z "$(pend_ts "$a")" ]; then
+							pend_set "$a" "$now" "$(state_get "$a" 4)" "$(state_get "$a" 5)" "$b"
+							log "探活判定（$(reason_text "$b")）：$(device_name "$a" "$(state_get "$a" 5)") ${a}，$(pend_grace "$b") 秒内回连则不推"
+						fi
+						;;
+				esac
 				;;
 		esac
 	done < "$RUNDIR/plan.tsv"
@@ -1608,7 +1990,26 @@ cmd_probe_tick() {
 	[ -s "$RUNDIR/new.tsv" ] && mv "$RUNDIR/new.tsv" "$STATE"
 	[ -s "$RUNDIR/probe.new" ] && mv "$RUNDIR/probe.new" "$PROBE"
 
-	# 墓碑里复活的设备：补回在线表（上线时间从现在算，它确实离开过一段）
+	# 有线的下线推送：逐条过闸门后合成一条
+	if [ -s "$lan_off" ]; then
+		: > "$RUNDIR/msg_lan_msg.tmp"
+		while IFS="$TAB" read -r _nm _hm _ip _mac; do
+			[ -n "$_mac" ] || continue
+			if ! notify_allowed "$_mac" down; then
+				log "下线推送被抑制（冷却中）：${_nm} ${_mac}"
+				continue
+			fi
+			row_offline "$_nm" "$_hm" "$_ip" "LAN_GONE" >> "$RUNDIR/msg_lan_msg.tmp"
+		done < "$lan_off"
+		if [ -s "$RUNDIR/msg_lan_msg.tmp" ] && [ "$(cfg notify_offline)" = "1" ]; then
+			n_now=$(trim_num "$(wc -l < "$STATE")")
+			notify "$(cize "$(color_of font_title '#6A65FF')" "设备下线 · $(date '+%H:%M')")" \
+				"$(msg_offline "$n_now" "$(cat "$RUNDIR/msg_lan_msg.tmp")" "")"
+		fi
+		rm -f "$RUNDIR/msg_lan_msg.tmp" "$lan_off" 2>/dev/null
+	fi
+
+	# 墓碑里复活的设备：补回在线表（走统一入场，抖动窗口内不推送）
 	for m in $revived; do
 		[ -n "$m" ] || continue
 		if state_has "$m"; then
@@ -1617,24 +2018,17 @@ cmd_probe_tick() {
 		fi
 		ip=$(awk -F'\t' -v k="$m" '$1==k { print $4; exit }' "$TOMB" 2>/dev/null)
 		xname=$(awk -F'\t' -v k="$m" '$1==k { print $5; exit }' "$TOMB" 2>/dev/null)
-		# 信号顺手从这一拍的列表里补上，省得页面上先空一列等对账
 		rs=$(awk -F'\t' -v k="$m" '$1==k { print $5; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
 		name=$(device_name "$m" "$xname")
 		tomb_del "$m"
-		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$m" "$now" "$now" "${ip:--}" "${xname:-}" "${rs:-}" >> "$STATE"
+		state_admit "$m" revive "$ip" "$xname" "$rs" >/dev/null
+		nrc=$?
 		probe_set "$m" 0 1 "$now" 0 ok "${rs:-}" 1
-		if [ "$(cfg notify_online)" = "1" ] && [ "$(cfg notify_offline)" = "1" ]; then
-			n_now=$(trim_num "$(wc -l < "$STATE")")
-			notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
-				"$(msg_online "$n_now" "$(row_online "$name" "$ip" "$m")" "")"
-		fi
-		log "设备恢复在线：${name} ${m} ${ip}（探活判定，无需等对账）"
+		[ "$nrc" = "0" ] && log "设备恢复在线：${name} ${m} ${ip:-?}（探活判定，无需等对账）"
+		[ "$nrc" = "1" ] && log "设备恢复在线（抖动窗口内，不推送）：${name} ${m} ${ip:-?}"
 	done
 
-	# 列表里有、在线表里没有的新设备：立刻补进来并推上线。
-	# 有线设备没有 iwevent 事件，过去只能等每 10 分钟一次的对账，
-	# 现在提前到探活一拍（probe_sec 秒）内。Wi-Fi 一般事件先到，state_has 会去重。
-	local nm nip nxname nrs n_name
+	# 列表里有、在线表里没有的新设备：先验证证据，再决定入不入表
 	for nm in $(awk -F'\t' 'NR==FNR { st[$1]=1; next } { m=$1; if (m != "" && !(m in st)) print m }' \
 			"$STATE" "$RUNDIR/alive.tsv" 2>/dev/null); do
 		[ -n "$nm" ] || continue
@@ -1643,18 +2037,55 @@ cmd_probe_tick() {
 		nip=$(awk -F'\t' -v k="$nm" 'tolower($1) == k { print $2; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
 		nxname=$(awk -F'\t' -v k="$nm" 'tolower($1) == k { print $3; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
 		nrs=$(awk -F'\t' -v k="$nm" 'tolower($1) == k { print $5; exit }' "$RUNDIR/raw.tsv" 2>/dev/null)
-		state_upsert "$nm" "$now" "$now" "$nip" "$nxname" "$nrs"
-		probe_set "$nm" 0 1 "$now" 0 ok "$nrs" 1
 		n_name=$(device_name "$nm" "$nxname")
-		if [ "$(cfg notify_online)" = "1" ]; then
-			n_now=$(trim_num "$(wc -l < "$STATE")")
-			notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
-				"$(msg_online "$n_now" "$(row_online "$n_name" "$nip" "$nm")" " · 列表检测")"
+
+		ev=""
+		case "$(awk -F'\t' -v k="$nm" '$1==k { print $2; exit }' "$RUNDIR/pres.tsv" 2>/dev/null)" in
+			1) ev=ping ;;
+		esac
+		if [ -z "$ev" ]; then
+			case "$(conn_get "$nm" 2)" in
+				lan) ev=list ;;
+				*) case "$nrs" in ''|'-'|0|0.0) ;; *) ev=rssi ;; esac ;;
+			esac
 		fi
-		log "设备上线（列表）：${n_name} ${nm} ${nip:-?}（探活一拍即报，不等对账）"
+
+		nrc=2
+		[ -n "$ev" ] && { state_admit "$nm" "$ev" "$nip" "$nxname" "$nrs"; nrc=$?; }
+
+		rot=0
+		group_rotated "$nm" "$n_name" "$now" && rot=1
+
+		case "$nrc" in
+			0)
+				probe_set "$nm" 0 1 "$now" 0 ok "$nrs" 1
+				tomb_del "$nm"
+				if [ "$rot" = "1" ]; then
+					log "设备上线（疑似同一设备换 MAC，不推送）：${n_name} ${nm} ${nip:-?}（${ev}）"
+					continue
+				fi
+				if [ "$(cfg notify_online)" = "1" ] && notify_allowed "$nm" up; then
+					n_now=$(trim_num "$(wc -l < "$STATE")")
+					notify "$(cize "$(color_of font_title '#6A65FF')" "设备上线 · $(date '+%H:%M')")" \
+						"$(msg_online "$n_now" "$(row_online "$n_name" "$nip" "$nm")" " · 列表检测")"
+				else
+					[ "$(cfg notify_online)" = "1" ] && log "上线推送被抑制（冷却中）：${n_name} ${nm}"
+				fi
+				log "设备上线（列表 · ${ev}）：${n_name} ${nm} ${nip:-?}"
+				;;
+			1)
+				probe_set "$nm" 0 1 "$now" 0 ok "$nrs" 1
+				tomb_del "$nm"
+				log "设备恢复在线（抖动窗口内，不推送）：${n_name} ${nm} ${nip:-?}（${ev}）"
+				;;
+			*)
+				log_throttled "evid:$nm" 1800 && \
+					log "列表新增设备但证据不足，暂不入表：${n_name} ${nm} ${nip:-?}"
+				;;
+		esac
 	done
 
-	# 到点的挂起项由这里顺带提交（不再靠每个断开来一个后台 sleep）
+	# 到点的挂起项由这里顺带提交（无线只留这一条提交路径）
 	sweep_pending_locked
 
 	lock_release
@@ -1665,17 +2096,41 @@ cmd_probe_tick() {
 # 小米侧上报「还能 ping 通」的名单（可选件：侧路由 ICMP 不通时才需要部署）
 # 这一路的用途只有一个：当侧路由 ping 不到客户端时，改由小米路由替我们 ping，
 # 结果喂进同一个 pres_arp.tsv，采样器不区分来源。
+# 小米侧上报「还能 ping 通」的名单 + 实时 RSSI + 系统指标 + 脚本版本/健康计数
 cmd_alive() {
 	local csv="$1" n="$2" rcsv="$3" c="$4" ld="$5" mu="$6" mt="$7" tp="$8"
+	local ver="$9" lf="${10}" wd="${11}" wm="${12}"
 
 	mkdir -p "$RUNDIR" 2>/dev/null
 
-	# 只留下真正的单播 MAC（全零/广播/组播一律丢掉，见 mac_ok）
+	# 心跳先记：脚本本身是活的
+	date +%s > "$ARP_HB"
+
+	# 小米侧这一轮什么都没探到（ARP 表空的瞬间、或全部降频轮空）：
+	# 这是「没有证据」，不是「全部不通」。照旧写 0 会被当成 ping 失败，
+	# 反而可能把无线设备误判死，所以这一轮直接不覆盖名单。
+	if [ -z "$csv" ] && [ "${n:-0}" = "0" ]; then
+		if [ -n "$ver" ]; then
+			printf '%s' "$ver" > "$MIVER" 2>/dev/null
+		fi
+		log_throttled "alive:empty" 1800 && \
+			log "小米侧探活上报：本轮没有探到任何设备（ARP 表为空或降频轮空），不作为证据"
+		return 0
+	fi
+
 	: > "$ARP_OK" 2>/dev/null
 	for m in $(echo "${csv:-}" | tr ',' ' ' | tr 'A-Z' 'a-z'); do
 		mac_ok "$m" && echo "$m" >> "$ARP_OK"
 	done
-	date +%s > "$ARP_HB"
+
+	if [ -n "$ver" ]; then
+		printf '%s' "$ver" > "$MIVER" 2>/dev/null
+	fi
+	if [ -n "$lf$wd$wm" ]; then
+		printf 'deauth=%s\nmlo=%s\nlinkdown=%s\nts=%s\n' \
+			"${wd:-0}" "${wm:-0}" "${lf:-0}" "$(date +%s)" > "$MIDIAG" 2>/dev/null
+	fi
+
 	# 小米侧 hostapd 的实时 RSSI：mac~rssi,mac~rssi（老脚本不带这个参数就清空）
 	if [ -n "$rcsv" ]; then
 		printf '%s\n' "$rcsv" | tr ',' '\n' | tr 'A-Z' 'a-z' \
@@ -1703,14 +2158,12 @@ cmd_alive() {
 			"$c" "$ld" "$mu" "$mt" "$tp" "$(date +%s)" > "$SYSNFO" 2>/dev/null
 	fi
 
-	# 这一拍「在线表里有、但没 ping 通」的是谁 —— 心跳数字掉下去时能直接看到掉的是哪台，
-	# 不用再对着一个单纯的数量猜「少的那一台是谁」。
+	# 这一拍「在线表里有、但没 ping 通」的是谁
 	: > "$RUNDIR/probe_missing.tsv" 2>/dev/null
 	if [ -f "$STATE" ]; then
 		local m2 _rest2
 		while IFS="$TAB" read -r m2 _rest2; do
 			[ -n "$m2" ] || continue
-			# arp_ok 是「一行一个 MAC」，没有制表符，必须整行精确比较
 			grep -qxF "$m2" "$ARP_OK" 2>/dev/null && continue
 			printf '%s\t%s\n' "$m2" "$(device_name "$m2" "")" >> "$RUNDIR/probe_missing.tsv" 2>/dev/null
 		done < "$STATE"
@@ -1718,11 +2171,151 @@ cmd_alive() {
 
 	miss_txt=""
 	if [ -s "$RUNDIR/probe_missing.tsv" ]; then
-		miss_txt="（未通：$(awk -F'\t' '{printf "%s %s、", $2, $1}' "$RUNDIR/probe_missing.tsv" | sed 's/、$//')）"
+		# 备注为空时 device_name 会回退成 MAC，别再打成「MAC MAC」
+		miss_txt="（未通：$(awk -F'\t' '{ if ($2 != "" && $2 != $1) printf "%s %s、", $2, $1; else printf "%s、", $1 }' \
+			"$RUNDIR/probe_missing.tsv" | sed 's/、$//')）"
 	fi
 
 	log "小米侧探活上报：${n:-?} 台可 ping 通${miss_txt}"
 	return 0
+}
+
+# ── 判定一：有线 ──────────────────────────────────────
+# 小米侧「有线」的在线列表是及时的：列表里有就是在线，没有就是离网。
+# 因此有线这条路径完全不看 ping / 信号，也不设宽限（lan_miss 默认 1 拍即判）。
+plan_lan() {
+	local now lm
+	now=$(date +%s)
+	lm=$(lan_miss)
+	awk -F'\t' -v OFS='\t' -v A="$RUNDIR/alive.tsv" -v P="$PROBE" -v C="$CONN" \
+		-v now="$now" -v LM="$lm" '
+		BEGIN {
+			while ((getline l < A) > 0) { split(l, a, "\t"); if (a[1] != "") al[a[1]] = 1 }
+			close(A)
+			while ((getline l < P) > 0) {
+				split(l, a, "\t")
+				if (a[1] == "") continue
+				pm[a[1]] = a[5] + 0
+			}
+			close(P)
+			while ((getline l < C) > 0) { split(l, a, "\t"); if (a[1] != "") cn[a[1]] = a[2] }
+			close(C)
+		}
+		{
+			m = $1
+			if (m == "" || cn[m] != "lan") next
+			miss = pm[m]
+			if (m in al) {
+				print "S", m, $2, now, $4, $5, $6
+				print "U", m, 0, 0, 0, 0, "ok", $6, 0
+				next
+			}
+			miss = miss + 1
+			if (miss >= LM) print "D", m, "LAN_GONE"
+			else print "S", m, $2, $3, $4, $5, $6
+			print "U", m, 0, 0, 0, miss, "wan", $6, 0
+		}' "$STATE" 2>/dev/null
+}
+
+# ── 判定二：无线 ──────────────────────────────────────
+# 小米列表对无线有十几分钟延迟：列表只是元数据，判死只认「实时信号 + 连续 ping 失败」。
+#   信号低于阈值 + 连续失败 probe_fail 拍      → WEAK（信号弱）
+#   实时信号通道明确没有它 + 连续失败 probe_fail 拍 → GONE（未检测到）
+# 信号还在（高于阈值）时，ping 不通一律算休眠，不判死。
+plan_wlan() {
+	local now fa rslive rsok
+	now=$(date +%s)
+	fa=$(probe_fail)
+	rslive=$(wc -l < "$RUNDIR/fresh.tsv" 2>/dev/null | tr -d ' ')
+	case "$rslive" in ''|*[!0-9]*) rslive=0 ;; esac
+	rsok=$(rssi_ok)
+	[ -n "$rsok" ] || rsok=0
+	awk -F'\t' -v OFS='\t' -v A="$RUNDIR/alive.tsv" -v P="$PROBE" -v R="$RUNDIR/pres.tsv" \
+		-v K="$RUNDIR/skip.tsv" -v RF="$RUNDIR/fresh.tsv" -v FE="$RUNDIR/fresh_ever.tsv" \
+		-v C="$CONN" -v RSLIVE="$rslive" -v RSOK="$rsok" -v THR="$(rssi_thresh)" \
+		-v now="$now" -v FA="$fa" '
+		BEGIN {
+			while ((getline l < A) > 0) { split(l, a, "\t"); if (a[1] != "") { al[a[1]] = 1; ar[a[1]] = a[2] } }
+			close(A)
+			while ((getline l < P) > 0) {
+				split(l, a, "\t")
+				if (a[1] == "") continue
+				pf[a[1]] = a[2] + 0; pwas[a[1]] = a[3] + 0; plo[a[1]] = a[4] + 0
+				pmi[a[1]] = a[5] + 0; prs[a[1]] = a[7]; psw[a[1]] = a[8] + 0
+			}
+			close(P)
+			while ((getline l < R) > 0) { split(l, a, "\t"); if (a[1] != "") pr[a[1]] = a[2] + 0 }
+			close(R)
+			while ((getline l < K) > 0) { if (l != "") skip[l] = 1 }
+			close(K)
+			while ((getline l < RF) > 0) { if (l != "") rf[l] = 1 }
+			close(RF)
+			while ((getline l < FE) > 0) { if (l != "") fever[l] = 1 }
+			close(FE)
+			while ((getline l < C) > 0) {
+				split(l, a, "\t")
+				if (a[1] == "") continue
+				cn[a[1]] = a[2]; ew[a[1]] = a[5] + 0
+			}
+			close(C)
+		}
+		{
+			m = $1
+			if (m == "" || cn[m] == "lan") next
+			alive = (m in al)
+			pgr = (m in pr) ? pr[m] : -1
+			was = (m in pwas) ? pwas[m] : 0
+			fn = (m in pf) ? pf[m] : 0
+			miss = (m in pmi) ? pmi[m] : 0
+			ok_t = (m in plo) ? plo[m] : 0
+			saw = (m in psw) ? psw[m] : 0
+			last = $3
+			rs = alive ? ar[m] : $6
+			# 这里只留「确实报过信号值」这一条：从没见过信号的设备（驱动不上报）
+			# 不能被信号规则判死，只能靠「列表消失 + ping 不通」那条路。
+			rsv = (rs ~ /^-?[0-9]+$/ && rs + 0 != 0) ? 1 : 0
+			if (rsv == 1) saw = 1
+			rfv = (m in rf) ? 1 : 0
+			rss_weak = (rsv == 1 && THR < 0 && (rs + 0) <= THR) ? 1 : 0
+			sig_gone = (rsv == 0) ? 1 : (rss_weak ? 1 : ((RSLIVE == 1 && rfv == 0 && (m in fever)) ? 1 : 0))
+
+			fa2 = FA
+			mg = 2
+			if (cn[m] == "unknown") { fa2 = FA + 1; mg = FA + 2 }
+
+			verdict = ""
+			stt = "ok"
+
+			if (pgr == 1) {
+				fn = 0; miss = 0; was = 1; ok_t = now; last = now
+			}
+			else if (m in skip) {
+				fn = 0; miss = 0
+				if (alive) last = now
+			}
+			else if (pgr == 0 && RSOK == 1 && saw == 1 && sig_gone == 1) {
+				fn = fn + 1; miss = 0
+				if (fn >= fa2) verdict = rss_weak ? "WEAK" : "SILENT"
+				else stt = "weak"
+			}
+			else if (!alive && pgr == 0) {
+				miss = miss + 1; fn = 0
+				if (miss >= mg) verdict = "GONE"
+				else stt = "wan"
+			}
+			else {
+				fn = 0
+				if (alive) { miss = 0; last = now }
+			}
+
+			print "S", m, $2, last, $4, $5, rs
+			if (verdict != "") print "D", m, verdict
+			# 撤销挂起必须有正向证据：ping 通 / 在跳过名单。
+			# 「还在小米列表里」对无线不算证据（列表滞后十几分钟），
+			# 以前这里只要 alive 就清挂起，导致弱信号设备的挂起被一拍拍重置、判死时间乱跳。
+			else if (pgr == 1 || (m in skip)) print "A", m
+			print "U", m, fn, was, ok_t, miss, stt, rs, saw
+		}' "$STATE" 2>/dev/null
 }
 
 # ── 探活诊断（页面按钮 / 命令行）────────────────────
@@ -1933,6 +2526,38 @@ cmd_sys() {
 	return 1
 }
 
+# ── 诊断（页面「诊断」面板 / 命令行 mi-device-monitor diag）────
+cmd_diag() {
+	local hb nl nw nu
+
+	echo "ver_soft=$SOFT_VER"
+	echo "ver_xiaomi=$(cat "$MIVER" 2>/dev/null)"
+	hb=$(cat "$ARP_HB" 2>/dev/null)
+	case "$hb" in
+		''|*[!0-9]*) echo "probe_hb_age=-1" ;;
+		*) echo "probe_hb_age=$(( $(date +%s) - hb ))" ;;
+	esac
+	echo "probe_on=$(probe_on)"
+	echo "probe_sec=$(probe_sec)"
+	echo "probe_fail=$(probe_fail)"
+	echo "rssi_thresh=$(rssi_thresh)"
+	echo "lan_miss=$(lan_miss)"
+	echo "notify_cooldown=$(notify_cooldown)"
+	nl=$(awk -F'\t' '$2 == "lan" { n++ } END { print n + 0 }' "$CONN" 2>/dev/null)
+	nw=$(awk -F'\t' '$2 == "wlan" { n++ } END { print n + 0 }' "$CONN" 2>/dev/null)
+	nu=$(awk -F'\t' '$2 == "unknown" { n++ } END { print n + 0 }' "$CONN" 2>/dev/null)
+	echo "conn_lan=$nl"
+	echo "conn_wlan=$nw"
+	echo "conn_unknown=$nu"
+	echo "state=$(trim_num "$(wc -l < "$STATE" 2>/dev/null)")"
+	echo "tomb=$(trim_num "$(wc -l < "$TOMB" 2>/dev/null)")"
+	echo "pend=$(trim_num "$(wc -l < "$PEND" 2>/dev/null)")"
+	echo "flap=$(awk -F'\t' '$7 == 1 { n++ } END { print n + 0 }' "$HIST" 2>/dev/null)"
+	echo "rssi_live=$(trim_num "$(wc -l < "$RSSI" 2>/dev/null)")"
+	sed -n 's/^deauth=/mi_deauth=/p; s/^mlo=/mi_mlo=/p; s/^linkdown=/mi_linkdown=/p' "$MIDIAG" 2>/dev/null
+	return 0
+}
+
 cmd_test() {
 	local ok_c fail_c t
 
@@ -1957,6 +2582,21 @@ cmd_test() {
 	echo "已发送测试推送，请查看钉钉/Bark。"
 }
 
+# ── 只跑判定、不改任何状态（测试与排障用）────────────
+# 输出与 cmd_probe_tick 内部同名：S=新状态行 A=撤销挂起 D=判死 U=探活记账
+cmd_plan() {
+	[ -f "$STATE" ] || { echo "NO_STATE"; return 1; }
+	local f
+	for f in alive.tsv probe.tsv pres.tsv skip.tsv fresh.tsv fresh_ever.tsv raw.tsv conn.tsv; do
+		[ -f "$RUNDIR/$f" ] || : > "$RUNDIR/$f"
+	done
+	plan_lan > "$RUNDIR/plan_lan.tsv" 2>/dev/null
+	plan_wlan > "$RUNDIR/plan_wlan.tsv" 2>/dev/null
+	cat "$RUNDIR/plan_lan.tsv" "$RUNDIR/plan_wlan.tsv" 2>/dev/null
+	rm -f "$RUNDIR/plan_lan.tsv" "$RUNDIR/plan_wlan.tsv" 2>/dev/null
+	return 0
+}
+
 case "$1" in
 	check)   cmd_check ;;
 	loop)    cmd_loop ;;
@@ -1966,8 +2606,14 @@ case "$1" in
 	test)    cmd_test ;;
 	probe)   cmd_probe ;;
 	probe_tick) cmd_probe_tick ;;
-	alive)   cmd_alive "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" ;;
+	alive)   cmd_alive "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" ;;
+	diag)    cmd_diag ;;
+	plan)    cmd_plan ;;
+	admit)   state_admit "$2" "$3" "$4" "$5" "$6"; echo "rc=$?" ;;
+	mac)     mac_ok "$2" && echo ok || echo bad ;;
+	gate)    notify_allowed "$2" "$3" && echo allowed || echo suppressed ;;
+	classify) classify_all "$2" ;;
 	event)        cmd_event "$2" "$3" "$4" "$5" "$6" "$7" ;;
 	event_commit) cmd_event_commit "$2" ;;
-	*)       echo "usage: $0 {check|loop|devices|sys|digest|test|probe|probe_tick|alive|event|event_commit}" ; exit 1 ;;
+	*)       echo "usage: $0 {check|loop|devices|sys|digest|test|probe|probe_tick|diag|plan|admit|mac|gate|classify|alive|event|event_commit}" ; exit 1 ;;
 esac

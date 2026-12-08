@@ -8,20 +8,24 @@ echo $$ > /tmp/mdm-probe.pid  # 供 ensure.sh 去重
 #   1) 软路由能 ping 通 → 根本不需要这个脚本（默认就走这条）
 #   2) 软路由 ping 不通 → 部署本脚本，补上这一路证据
 #
-# 上报格式：GET /cgi-bin/alive?k=<密钥>&m=<mac,mac,...>&n=<台数>
-# 密钥与事件通道同一个（uci get mi-device-monitor.main.event_key，装 ipk 后自动生成）。
-# 1.10 起顺带上报 hostapd 的实时 RSSI（r=mac~rssi,...），供快探判定「信号没了」。
+# 上报格式：GET /cgi-bin/alive?k=<密钥>&m=<mac,mac,...>&n=<台数>&v=<版本>
+# 1.24 起同时上报：脚本版本 v、dmesg 健康计数 wd/wm/lf（仅供页面诊断，不参与判定）。
 
 H='__HOST__'
 P='__PORT__'
 K='__KEY__'
 IV='__IV__'      # 上报间隔秒数（兜底值；运行时从软路由 /cgi-bin/cfg 拉最新的 probe_sec）
-MAXPING=48       # 每轮最多的 ping 数量，防止把路由器拖死
+V='__VER__'
+MAXPING=16       # 每轮最多的 ping 数量（主力是软路由自己 ping，这里只是补充证据）
+HBF=/tmp/mdm-probe.hb
+BADF=/tmp/mdm_ping_bad
 
 [ -n "$IV" ] || IV=20
 IV_MIN=5
 IV_MAX=300
 PE=1
+PB=3          # 连续失败几次后降频（软路由 ping_backoff，运行时从 /cgi-bin/cfg 拉）
+ROUND=0
 
 # 从软路由拉运行参数：改了 probe_sec / probe_enable 不用重推脚本，下一拍自动生效。
 # 拉不到（软路由重启/断网）就沿用当前值，绝不因此停摆。
@@ -35,6 +39,11 @@ fetch_cfg() {
 	esac
 	_npe=$(printf '%s\n' "$_r" | tr -d '\r' | sed -n 's/^pe=//p' | head -n 1)
 	case "$_npe" in 0) PE=0 ;; *) PE=1 ;; esac
+	_npb=$(printf '%s\n' "$_r" | tr -d '\r' | sed -n 's/^pb=//p' | head -n 1)
+	case "$_npb" in
+		''|*[!0-9]*) : ;;
+		*) [ "$_npb" -ge 1 ] 2>/dev/null && [ "$_npb" -le 20 ] 2>/dev/null && PB="$_npb" ;;
+	esac
 }
 
 # 真实系统指标：小米本地 HTTP API 的 cpu.load 是整数负载、temperature 恒 0，
@@ -60,9 +69,20 @@ temp_c() {
 
 # 待探地址：/proc/net/arp 里「已关联或有近期流量」的条目。
 # 不用 iw / hostapd_cli，因为小米固件常常没装这些工具；/proc/net/arp 一定有。
+# 连续失败 PB（默认 3，来自软路由的 ping_backoff）次以上的 MAC 降频成每 5 轮才试一次：
+# 别把弱信号终端当成「必须每轮唤醒」的对象。
 targets() {
 	awk 'NR > 1 && $2 != "0x0" && $4 != "00:00:00:00:00:00" { print $4 "\t" $1 }' \
-		/proc/net/arp 2>/dev/null | sort -u | head -n "$MAXPING"
+		/proc/net/arp 2>/dev/null | sort -u | awk -v r="$ROUND" -v bf="$BADF" -v PB="$PB" '
+		BEGIN {
+			while ((getline l < bf) > 0) {
+				split(l, a, "\t")
+				if (a[1] != "") bad[a[1]] = a[2] + 0
+			}
+			close(bf)
+		}
+		{ if (($1 in bad) && bad[$1] >= PB && (r % 5) != 0) next; print }
+	' | head -n "$MAXPING"
 }
 
 # 每台终端的实时 RSSI：hostapd/驱动里就有（米家 App 的信号图标也是这份数据），
@@ -94,13 +114,39 @@ rssi_all() {
 	'
 }
 
-# 并发 ping，否则串行 48 台最坏要 48 秒，比上报周期还长。
+# 失败计数：连续失败 +1；一旦 ping 通就从表里删掉（下次恢复每轮都试）。
+# 表超过 200 行就只留最近的部分，别让 /tmp 长草。
+bad_track() { # $1=本拍失败的 MAC 列表文件  $2=本拍成功的 MAC 列表文件
+	local ft="$1" okf="$2"
+	[ -f "$BADF" ] || : > "$BADF"
+	# 1) 成功的清零
+	awk -F'\t' -v OFS='\t' '
+		FILENAME == ARGV[1] { ok[$1] = 1; next }
+		$1 == "" { next }
+		{ if ($1 in ok) next; print }
+	' "$okf" "$BADF" > "$BADF.t1" 2>/dev/null
+	# 2) 失败的计数（已有的 +1，没有的插入 1）
+	awk -F'\t' -v OFS='\t' '
+		FILENAME == ARGV[1] { bad[$1] = 1; next }
+		$1 == "" { next }
+		{ if ($1 in bad) { $2 = $2 + 1; hit[$1] = 1 } print }
+		END { for (m in bad) if (!(m in hit)) print m, 1 }
+	' "$ft" "$BADF.t1" > "$BADF.t2" 2>/dev/null
+	mv "$BADF.t2" "$BADF" 2>/dev/null
+	rm -f "$BADF.t1" 2>/dev/null
+	if [ "$(wc -l < "$BADF" 2>/dev/null)" -gt 200 ]; then
+		tail -n 200 "$BADF" > "$BADF.t2" 2>/dev/null && mv "$BADF.t2" "$BADF"
+	fi
+}
+
+# 并发 ping，否则串行 16 台最坏要 16 秒，比上报周期还长。
 # 注意必须先落到文件再读：如果把 while 接在管道后面，它在子 shell 里跑，
 # 后面那个 wait 等不到这些后台 ping。
 probe_all() {
 	TMP=/tmp/mdm_alive.$$
 	: > "$TMP"
-	: > "$TMP.in"
+	: > "$TMP.ok"
+	: > "$TMP.bad"
 
 	targets > "$TMP.in" 2>/dev/null
 
@@ -109,19 +155,39 @@ probe_all() {
 		(
 			if ping -c 1 -W 1 "$ip" >/dev/null 2>&1; then
 				echo "$mac" >> "$TMP"
+				printf '%s\n' "$mac" >> "$TMP.ok"
+			else
+				printf '%s\n' "$mac" >> "$TMP.bad"
 			fi
 		) &
 	done < "$TMP.in"
 	wait
 
 	cat "$TMP" 2>/dev/null
-	rm -f "$TMP" "$TMP.in" 2>/dev/null
+	bad_track "$TMP.bad" "$TMP.ok"
+	rm -f "$TMP" "$TMP.in" "$TMP.ok" "$TMP.bad" 2>/dev/null
+}
+
+# dmesg 健康计数（每 5 轮采一次）：给页面看「小米侧到底在发生什么」，
+# 比如客户端主动断开、MLO 重组、网口断链。只做展示，不参与任何判定。
+diag_count() {
+	WD=''
+	WM=''
+	LF=''
+	[ $((ROUND % 5)) -eq 0 ] || return 0
+	WD=$(dmesg 2>/dev/null | grep -c -i 'de-auth\|deauth' 2>/dev/null)
+	WM=$(dmesg 2>/dev/null | grep -c 'ERROR.MLO' 2>/dev/null)
+	LF=$(dmesg 2>/dev/null | grep -c 'link down' 2>/dev/null)
 }
 
 # 首次先睡一小会儿，避开开机时的并发高峰
 sleep 5
 
 while true; do
+	ROUND=$((ROUND + 1))
+	# 心跳：ensure.sh 据此判断「pid 活着但卡死」
+	date +%s > "$HBF" 2>/dev/null
+
 	# 每拍先问一次软路由：间隔/开关都以软路由上的 uci 为准
 	fetch_cfg
 	if [ "$PE" = "0" ]; then
@@ -151,7 +217,9 @@ while true; do
 
 	RS=$(rssi_all | tr '\n' ',' | sed 's/,$//')
 
-	curl -s -m 5 -o /dev/null "http://$H:$P/cgi-bin/alive?k=$K&m=$LIST&n=$N&r=$RS&c=$CPU&ld=$LOAD&mu=$MU&mt=$MT&tp=$TP" \
+	diag_count
+
+	curl -s -m 5 -o /dev/null "http://$H:$P/cgi-bin/alive?k=$K&v=$V&m=$LIST&n=$N&r=$RS&c=$CPU&ld=$LOAD&mu=$MU&mt=$MT&tp=$TP&wd=$WD&wm=$WM&lf=$LF" \
 		</dev/null >/dev/null 2>&1
 
 	sleep "$IV"

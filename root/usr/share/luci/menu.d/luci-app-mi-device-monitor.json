@@ -95,5 +95,12 @@
       "module": "luci.controller.mi_device_monitor",
       "function": "act_rssi"
     }
+  },
+  "admin/services/mi-device-monitor/diag": {
+    "action": {
+      "type": "function",
+      "module": "luci.controller.mi_device_monitor",
+      "function": "act_diag"
+    }
   }
 }

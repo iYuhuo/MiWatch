@@ -29,6 +29,8 @@ import threading
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONF_PATH = os.path.join(BASE, "deploy_gui.json")
 IPK_PATTERN = "luci-app-mi-device-monitor_"
+# 与 Makefile / build_ipk.py / worker 里的 SOFT_VER 保持一致
+VERSION = "1.24"
 ACCENT = "#2a7de1"
 
 PARAM_KEYS = ["event_enable", "event_port", "event_key", "event_grace",
@@ -168,12 +170,14 @@ def _read_text(rel):
 def render_probe(host, port, key, iv):
     s = _read_text(os.path.join("root", "usr", "lib", "mdm", "mdm-xiaomi-probe.sh.tpl"))
     return (s.replace("__HOST__", host).replace("__PORT__", str(port))
-             .replace("__KEY__", key).replace("__IV__", str(iv)))
+             .replace("__KEY__", key).replace("__IV__", str(iv))
+             .replace("__VER__", VERSION))
 
 
 def render_hook(host, port, key):
     s = _read_text(os.path.join("root", "usr", "lib", "mdm", "mdm-hook.sh.tpl"))
-    return s.replace("__HOST__", host).replace("__PORT__", str(port)).replace("__KEY__", key)
+    return (s.replace("__HOST__", host).replace("__PORT__", str(port))
+             .replace("__KEY__", key).replace("__VER__", VERSION))
 
 
 def render_ensure():
@@ -305,6 +309,38 @@ class Deployer:
         self.log("   探活进程：%d 个" % n)
         if n < 1:
             raise RuntimeError("探活进程没有起来")
+        # 校验落盘内容与本次渲染完全一致：以前只看「文件在不在」，
+        # 结果 /data/mdm 与 /etc/iwevent.d 一起停在旧版本，非法 MAC 一直没人发现。
+        self._verify_remote(r, lan, key, port or self.cfg.get("event_port") or 5199,
+                            iv or self.cfg.get("probe_sec") or 20)
+
+    def _verify_remote(self, r, lan, key, port, iv):
+        import hashlib
+
+        def h(text):
+            # 安装脚本用 here-doc 写文件，会在内容后再补一个换行，所以按「内容 + \n」算 md5
+            return hashlib.md5((text + "\n").encode("utf-8")).hexdigest()
+
+        want = {
+            "/data/mdm/mdm.sh": h(render_hook(lan, port, key)),
+            "/data/mdm/xiaomi-probe.sh": h(render_probe(lan, port, key, iv)),
+            "/data/mdm/ensure.sh": h(render_ensure()),
+        }
+        want["/etc/iwevent.d/mdm.sh"] = want["/data/mdm/mdm.sh"]
+        rc, out = r.run("md5sum /data/mdm/mdm.sh /data/mdm/xiaomi-probe.sh "
+                        "/data/mdm/ensure.sh /etc/iwevent.d/mdm.sh 2>&1")
+        got = {}
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) >= 2:
+                got[parts[1]] = parts[0]
+        bad = []
+        for path, md5 in want.items():
+            if got.get(path) != md5:
+                bad.append("%s（远端 %s / 应为 %s）" % (path, got.get(path, "缺失"), md5))
+        if bad:
+            raise RuntimeError("小米侧脚本校验失败：\n  " + "\n  ".join(bad))
+        self.log("   校验通过：钩子/探活/自愈 md5 与本次下发一致（v%s）" % VERSION)
 
     def self_check(self, key="", lan=""):
         self.log("③ 自检 ...")
@@ -319,8 +355,11 @@ class Deployer:
         rc, out = soft.run("ls /tmp/mi-device-monitor/rssi.tsv 2>/dev/null && cat /tmp/mi-device-monitor/rssi.tsv")
         self.log("   RSSI：\n   " + out.strip().replace("\n", "\n   "))
         xm = self.xiaomi()
-        rc, out = xm.run("ls -l /etc/iwevent.d/mdm.sh; tail -1 /etc/crontabs/root")
+        rc, out = xm.run("ls -l /etc/iwevent.d/mdm.sh; grep -m1 '^V=' /data/mdm/mdm.sh; "
+                         "cat /tmp/mdm-probe.hb 2>/dev/null; tail -1 /etc/crontabs/root")
         self.log("   小米路由：\n   " + out.strip().replace("\n", "\n   "))
+        rc, out = soft.run("/usr/bin/mi-device-monitor diag 2>&1")
+        self.log("   软路由诊断：\n   " + out.strip().replace("\n", "\n   "))
 
     def run_all(self):
         self.log("=== 开始部署 ===")
@@ -427,6 +466,8 @@ def cli_main(argv):
     ap.add_argument("--ipk", default="")
     ap.add_argument("--event-port", type=int, default=5199)
     ap.add_argument("--probe-sec", type=int, default=20)
+    ap.add_argument("--xiaomi-only", action="store_true",
+                    help="只重新下发小米侧脚本（钩子/探活/自愈），不装 ipk；每次都强制覆盖并校验 md5")
     a = ap.parse_args(argv)
 
     cfg = load_cfg()
@@ -442,7 +483,19 @@ def cli_main(argv):
     def log(msg):
         print(msg, flush=True)
 
-    Deployer(cfg, log).run_all()
+    d = Deployer(cfg, log)
+    if a.xiaomi_only:
+        soft = d.soft()
+        rc, out = soft.run("uci -q get mi-device-monitor.main.event_key")
+        key = out.strip()
+        if not key:
+            raise SystemExit("读不到软路由上的 event_key，先在页面上保存一次配置")
+        rc, out = soft.run("uci -q get network.lan.ipaddr")
+        lan = (cfg.get("hook_host") or "").strip() or out.strip() or cfg["soft_host"]
+        d.deploy_xiaomi(key, lan, cfg.get("event_port") or 5199, cfg.get("probe_sec") or 20)
+        return 0
+
+    d.run_all()
     return 0
 
 

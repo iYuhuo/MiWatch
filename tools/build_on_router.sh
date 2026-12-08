@@ -53,7 +53,7 @@ SIZE=$(du -sb rootfs 2>/dev/null | awk '{print $1}')
 
 cat > control/control <<EOF
 Package: luci-app-mi-device-monitor
-Version: 1.23-r8
+Version: 1.24-r1
 Depends: luci-base, curl, jq
 Section: luci
 Priority: optional
@@ -73,6 +73,8 @@ cat > control/postinst <<'EOF'
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 # 建事件接收用的 uhttpd 第二实例 + 生成密钥 + 迁移对账周期（幂等）
 [ -x /usr/lib/mdm/setup-uhttpd.sh ] && /usr/lib/mdm/setup-uhttpd.sh
+# 升级时把新增配置项补进 /etc/config（uci-defaults 只在首次安装时跑，升级不会自动执行）
+[ -x /etc/uci-defaults/90_luci-app-mi-device-monitor ] && /etc/uci-defaults/90_luci-app-mi-device-monitor 2>/dev/null
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 /etc/init.d/rpcd reload 2>/dev/null
 /etc/init.d/uhttpd restart 2>/dev/null
@@ -82,13 +84,13 @@ EOF
 chmod 755 control/postinst
 
 # ── 3) 组装 ───────────────────────────────────────────
-rm -f control.tar.gz data.tar.gz debian-binary mdm-1.23.ipk
+rm -f control.tar.gz data.tar.gz debian-binary mdm-1.24.ipk
 
 ( cd control && tar -czf ../control.tar.gz . )
 ( cd rootfs  && tar -czf ../data.tar.gz . )
 printf '2.0\n' > debian-binary
 
-tar -czf mdm-1.23.ipk debian-binary data.tar.gz control.tar.gz
+tar -czf mdm-1.24.ipk debian-binary data.tar.gz control.tar.gz
 
-ls -l mdm-1.23.ipk
+ls -l mdm-1.24.ipk
 echo BUILD_OK

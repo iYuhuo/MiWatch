@@ -9,8 +9,8 @@ SRC=${1:-$SELF_DIR}
 OUT=${2:-$SELF_DIR}
 
 PKG=luci-app-mi-device-monitor
-VER=1.23
-REL=8
+VER=1.24
+REL=1
 ARCH=all
 
 W=$(mktemp -d)

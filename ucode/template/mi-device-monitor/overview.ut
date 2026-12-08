@@ -20,6 +20,8 @@
 		<button class="mdm-tab" data-tab="ui">外观</button>
 	</div>
 
+	<div id="mdm-banner" class="mdm-banner mdm-hide"></div>
+
 	<!-- 在线设备 -->
 	<div class="mdm-pane" id="pane-dev">
 		<div class="mdm-toolbar">
@@ -36,13 +38,14 @@
 						<th>设备</th>
 						<th style="width:150px">MAC</th>
 						<th style="width:112px">IP</th>
+						<th style="width:64px">连接</th>
 						<th style="width:74px">信号</th>
 						<th style="width:120px">在线时长</th>
 						<th style="width:170px">备注</th>
 					</tr>
 				</thead>
 				<tbody id="mdm-rows">
-					<tr><td colspan="7" class="mdm-empty">正在读取…</td></tr>
+					<tr><td colspan="8" class="mdm-empty">正在读取…</td></tr>
 				</tbody>
 			</table>
 		</div>
@@ -119,6 +122,32 @@
 				<label class="mdm-sw"><input type="checkbox" id="event_enable"><span>接收小米路由事件</span></label>
 			</div>
 			<p class="mdm-hint">探活周期/开关会通过 <code>/cgi-bin/cfg</code> 下发给小米侧脚本，改完下一拍自动生效，不用重推脚本。事件密钥留空表示不改。</p>
+		</div>
+
+		<div class="mdm-card">
+			<div class="mdm-card-title">有线 / 无线判定与防抖</div>
+			<div class="mdm-grid">
+				<label class="mdm-field"><span>有线判死拍数（默认 1）</span><input id="lan_miss" placeholder="1"></label>
+				<label class="mdm-field"><span>墓碑有效期（秒）</span><input id="tomb_ttl" placeholder="1800"></label>
+				<label class="mdm-field"><span>抖动窗口（秒）</span><input id="flap_window" placeholder="1800"></label>
+				<label class="mdm-field"><span>推送冷却（秒，0=不限）</span><input id="notify_cooldown" placeholder="900"></label>
+				<label class="mdm-field"><span>换 MAC 合并窗口（秒）</span><input id="group_window" placeholder="600"></label>
+				<label class="mdm-field"><span>每拍最多探活台数</span><input id="probe_cap" placeholder="32"></label>
+			</div>
+			<p class="mdm-hint">
+				有线只认小米的在线列表（它是有线的、更新及时）：列表里没有就算离网，不参与信号和 ping 判定。
+				无线只认实时证据：信号低于阈值 + 连续 <code>判死阈值</code> 拍 ping 不通，或实时信号消失 + 连续 ping 不通，才判死。
+				判死后墓碑期内的复活必须有强证据（ping 通 / 连上事件 / 信号回到阈值以上），抖动窗口内只入表不推送。
+			</p>
+		</div>
+
+		<div class="mdm-card">
+			<div class="mdm-card-title">诊断</div>
+			<div id="mdm-diag-box" class="mdm-kv-list">读取中…</div>
+			<div class="mdm-actions">
+				<button class="mdm-btn mdm-ghost" id="mdm-diag-refresh">刷新</button>
+				<span class="mdm-hint">小米侧的 deauth / MLO / 网口断链计数来自它自己的 dmesg：那是固件与驱动事件，不是本插件造成的。</span>
+			</div>
 		</div>
 
 		<div class="mdm-card">
@@ -348,6 +377,18 @@
 }
 #mdm .mdm-kv-name { font-size: 12px; opacity: .66; }
 #mdm .mdm-kv-val { font-size: 18px; font-weight: 600; word-break: break-all; }
+#mdm .mdm-kv-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+#mdm .mdm-kv-list .mdm-kv { padding: 8px 10px; gap: 3px; }
+#mdm .mdm-kv-list .mdm-kv-val { font-size: 14px; }
+#mdm .mdm-banner {
+	background: rgba(255,102,102,.12);
+	border: 1px solid rgba(255,102,102,.5);
+	border-radius: 8px;
+	padding: 9px 12px;
+	margin: 0 0 12px;
+	font-size: 13px;
+	line-height: 1.6;
+}
 #mdm .mdm-colorbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0 4px; }
 #mdm input[type=color] { width: 52px; height: 32px; padding: 0; border: 1px solid rgba(128,128,128,.35); border-radius: 6px; background: transparent; cursor: pointer; }
 #mdm .mdm-swatches { display: flex; gap: 6px; }
@@ -489,6 +530,7 @@
 		'font_title', 'font_ok', 'font_fail', 'font_info',
 		'log_max_kb', 'log_keep_days',
 		'probe_sec', 'probe_fail', 'silent_grace', 'rssi_thresh',
+		'lan_miss', 'tomb_ttl', 'flap_window', 'notify_cooldown', 'group_window', 'probe_cap',
 		'event_port', 'event_key', 'event_grace'];
 	var FLAGS = ['enabled', 'notify_online', 'notify_offline', 'digest_enable', 'digest_devices', 'digest_router',
 		'notify_dingtalk', 'table_format', 'log_enable', 'probe_enable', 'event_enable'];
@@ -510,6 +552,12 @@
 			if (!c.probe_fail) $('probe_fail').value = '3';
 			if (!c.rssi_thresh) $('rssi_thresh').value = '-88';
 			if (!c.silent_grace) $('silent_grace').value = '30';
+			if (!c.lan_miss) $('lan_miss').value = '1';
+			if (!c.tomb_ttl) $('tomb_ttl').value = '1800';
+			if (!c.flap_window) $('flap_window').value = '1800';
+			if (!c.notify_cooldown) $('notify_cooldown').value = '900';
+			if (!c.group_window) $('group_window').value = '600';
+			if (!c.probe_cap) $('probe_cap').value = '32';
 			if (!c.event_port) $('event_port').value = '5199';
 			if (!c.event_grace) $('event_grace').value = '60';
 								$('ui_color').value = c.ui_color || DEFAULT_COLOR;
@@ -537,7 +585,7 @@
 		});
 
 		if (!list.length) {
-			tb.innerHTML = '<tr><td colspan="7" class="mdm-empty">' +
+			tb.innerHTML = '<tr><td colspan="8" class="mdm-empty">' +
 				(ROWS.length ? '没有匹配的设备' : '暂无设备记录（等下一次检测，或在工具栏点「立即检测」）') + '</td></tr>';
 		}
 		else {
@@ -548,11 +596,14 @@
 					else if (r.probe === 'weak') { st = 'off'; txt = '信号弱'; }
 					else { st = 'on'; txt = '在线'; }
 				}
+				else if (r.dead) { txt = '已判死'; }
 				return '<tr data-mac="' + esc(r.mac) + '">' +
 					'<td><span class="mdm-tag ' + st + '">' + txt + '</span></td>' +
-					'<td>' + esc(r.name) + (r.online && r.live ? '<div class="mdm-hint" style="margin:2px 0 0">' + esc(r.live) + '前有活动</div>' : '') + '</td>' +
+					'<td>' + esc(r.name) + (r.online && r.live ? '<div class="mdm-hint" style="margin:2px 0 0">' + esc(r.live) + '前有活动</div>' : '') +
+						(!r.online && r.dead && r.reason ? '<div class="mdm-hint" style="margin:2px 0 0">' + esc(r.reason) + '</div>' : '') + '</td>' +
 					'<td class="mdm-mono">' + esc(r.mac) + '</td>' +
 					'<td class="mdm-mono">' + esc(r.ip || '-') + '</td>' +
+					'<td>' + connCell(r) + '</td>' +
 					'<td class="mdm-mono">' + rssiCell(r) + '</td>' +
 					'<td>' + (r.online ? esc(r.dur || '-') : '-') + '</td>' +
 					'<td><input class="memo" data-mac="' + esc(r.mac) + '" value="' + esc(r.memo || '') + '" title="点这里填备注"></td>' +
@@ -660,8 +711,19 @@
 
 
 	/* ---- 快速探活：只读信号状态 ---- */
-	function rssiCell(r) {
+	function connCell(r) {
+		var c = r.conn || '';
+		if (c === 'lan')
+			return '<span class="mdm-tag" style="opacity:.85" title="来源：' + esc(r.conn_src || '') + '">有线</span>';
+		if (c === 'wlan')
+			return '<span class="mdm-tag on" style="opacity:.85" title="来源：' + esc(r.conn_src || '') + '">无线</span>';
 		if (r.type === 'line' || r.type === 'wired')
+			return '<span class="mdm-tag" style="opacity:.85" title="来源：小米接口">有线</span>';
+		return '<span class="mdm-hint" title="来源：' + esc(r.conn_src || '推断') + '">未知</span>';
+	}
+
+	function rssiCell(r) {
+		if (r.conn === 'lan' || r.type === 'line' || r.type === 'wired')
 			return '<span class="mdm-tag" style="opacity:.8">有线</span>';
 		if (r.rssi == null || r.rssi === '') return '<span class="mdm-hint">-</span>';
 		var v = parseInt(r.rssi, 10);
@@ -694,6 +756,69 @@
 	}
 
 	$('mdm-rssi-refresh').addEventListener('click', loadRssi);
+
+	/* ---- 诊断（两侧脚本版本 + 小米侧驱动事件计数）---- */
+	var DIAG_LABELS = {
+		ver_soft: '软路由脚本版本',
+		ver_xiaomi: '小米侧脚本版本',
+		probe_hb_age: '小米侧探活心跳',
+		probe_on: '快速探活',
+		probe_sec: '探活周期（秒）',
+		probe_fail: '判死阈值（连续拍）',
+		rssi_thresh: '信号阈值（dBm）',
+		lan_miss: '有线判死拍数',
+		notify_cooldown: '推送冷却（秒）',
+		conn_lan: '有线设备',
+		conn_wlan: '无线设备',
+		conn_unknown: '未知类型',
+		state: '在线表条数',
+		tomb: '墓碑条数',
+		pend: '待确认条数',
+		flap: '标记为不稳定的设备',
+		rssi_live: '实时信号上报台数',
+		mi_deauth: '小米侧 deauth 计数',
+		mi_mlo: '小米侧 MLO 报错计数',
+		mi_linkdown: '小米侧网口断链计数'
+	};
+
+	function loadDiag() {
+		api('diag').then(function(r) {
+			var it = (r && r.items) || {};
+			var box = $('mdm-diag-box');
+			var parts = [];
+			for (var k in DIAG_LABELS) {
+				var v = it[k];
+				if (v == null || v === '') continue;
+				if (k === 'probe_hb_age') {
+					var n = parseInt(v, 10);
+					v = (isNaN(n) || n < 0) ? '未部署' : (n + ' 秒前');
+				}
+				parts.push('<div class="mdm-kv"><span class="mdm-kv-name">' + esc(DIAG_LABELS[k]) +
+					'</span><span class="mdm-kv-val">' + esc(String(v)) + '</span></div>');
+			}
+			if (box) box.innerHTML = parts.length ? parts.join('') :
+				'<div class="mdm-kv"><span class="mdm-kv-name">提示</span><span class="mdm-kv-val">没有诊断数据</span></div>';
+
+			/* 版本不一致 → 顶部红条：小米侧脚本还停在旧版本，判定会不一致 */
+			var vs = it.ver_soft || '', vx = it.ver_xiaomi || '';
+			var bn = $('mdm-banner');
+			if (vs && vx && vs !== vx) {
+				bn.className = 'mdm-banner';
+				bn.textContent = '小米侧脚本是 ' + vx + '，软路由侧是 ' + vs +
+					'：请用 deploy_gui.py 重新部署小米侧（旧钩子会把全零 MAC 也报上来）。';
+			}
+			else if (vs && !vx) {
+				bn.className = 'mdm-banner';
+				bn.textContent = '小米侧脚本没有上报版本：可能还是旧版本或探活脚本没起来，建议重新部署小米侧。';
+			}
+			else {
+				bn.className = 'mdm-banner mdm-hide';
+				bn.textContent = '';
+			}
+		}).catch(function() {});
+	}
+
+	$('mdm-diag-refresh').addEventListener('click', loadDiag);
 
 	/* ---- 日志 ---- */
 	var logRaw = '';
@@ -820,6 +945,7 @@
 	loadConfig();
 	loadStatus();
 	loadRssi();
+	loadDiag();
 	loadDevices();
 })();
 </script>

@@ -18,8 +18,8 @@ import tarfile
 import time
 
 PKG = "luci-app-mi-device-monitor"
-VERSION = "1.23"
-RELEASE = "8"
+VERSION = "1.24"
+RELEASE = "1"
 ARCH = "all"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +74,8 @@ POSTINST = """#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 # 建事件接收用的 uhttpd 第二实例 + 生成密钥 + 迁移对账周期（幂等）
 [ -x /usr/lib/mdm/setup-uhttpd.sh ] && /usr/lib/mdm/setup-uhttpd.sh
+# 升级时把新增配置项补进 /etc/config（uci-defaults 只在首次安装时跑）
+[ -x /etc/uci-defaults/90_luci-app-mi-device-monitor ] && /etc/uci-defaults/90_luci-app-mi-device-monitor 2>/dev/null
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 /etc/init.d/rpcd reload 2>/dev/null
 /etc/init.d/uhttpd restart 2>/dev/null

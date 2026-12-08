@@ -169,6 +169,12 @@ python deploy_gui.py --cli \
 
 `/etc` 是内存盘，重启后 `ensure.sh` 会从 `/data/mdm` 补回钩子和进程。
 
+**版本自检（1.24）**：三个脚本都带版本号（钩子/探活里的 `V='1.24'`），
+探活每拍随 `alive` 上报 `v=`，worker 写进 `xiaomi_ver`。
+页面「设置 → 诊断」里两侧版本不一致时顶部会出红条，`deploy_gui.py` 部署完也会
+逐个文件比对 md5 —— 上一版就是因为 `/data/mdm` 与 `/etc/iwevent.d` 一起停在旧版本，
+全零 MAC 才一直往软路由报。`ensure.sh` 现在也是**内容不一致就覆盖**，不再只看文件是否存在。
+
 ---
 
 ## 设备侧 HTTP 接口
@@ -176,28 +182,64 @@ python deploy_gui.py --cli \
 事件接收实例监听 `5199`，全部用 `event_key` 鉴权：
 
 ```text
-GET /cgi-bin/ev?k=KEY&m=<mac>&a=<ACTION>&ip=<ip>&nm=<name>&i=<iface>
-GET /cgi-bin/alive?k=KEY&m=<mac,mac>&n=<count>&r=<mac~rssi,...>
+GET /cgi-bin/ev?k=KEY&v=<版本>&m=<mac>&a=<ACTION>&ip=<ip>&nm=<name>&i=<iface>
+GET /cgi-bin/alive?k=KEY&v=<版本>&m=<mac,mac>&n=<count>&r=<mac~rssi,...>
                   &c=<cpu%>&ld=<load>&mu=<mem%>&mt=<memMB>&tp=<temp℃>
+                  &wd=<deauth数>&wm=<MLO报错数>&lf=<网口断链数>
 GET /cgi-bin/cfg?k=KEY          →  iv=<秒>\npe=<0|1>
 ```
 
-- `ev`：只接收，转给 worker 异步处理
-- `alive`：`m/n/r` 是 ping 与 RSSI；`c/ld/mu/mt/tp` 是真实系统指标（5 分钟内有效）
+- `ev`：只接收，转给 worker 异步处理；`v` 用于版本自检
+- `alive`：`m/n/r` 是 ping 与 RSSI；`c/ld/mu/mt/tp` 是真实系统指标（5 分钟内有效）；
+  `wd/wm/lf` 是小米侧 dmesg 计数，只用于页面「诊断」展示，不参与判定
 - `cfg`：下发探活周期与开关
 
 ---
 
 ## 判定逻辑
 
-- **Wi-Fi 上线**：`ASSOC`/`AUTHORIZE` 事件；`ASSOC` 后紧跟的 `AUTHORIZE` 按 MAC 去重
-- **Wi-Fi 下线**：`DISASSOC` 先进挂起表，`event_grace` 秒内回连不报；被踢/拉黑用更短宽限
-- **走远（无响应）**：实时 RSSI 从 hostapd 消失 + ping 明确失败，连续 `probe_fail` 拍
-- **列表消失（未检测到）**：小米设备列表连续 2 拍没有它；有线设备 1 拍即判
-- **深睡手机**：RSSI 还在 → 不判死（`probe_skip` 可跳过休眠就断网的设备）
-- **墓碑**：判死后 10 分钟内不重复判；期间回来会补一条上线
-- **同备注别名多 MAC**：合并成一条推送；另一条在线时，单条下线不推（换链路）
-- **新设备**：探活一拍内补进在线表并推上线（Wi-Fi 事件通常更快，`state_has` 去重）
+> 1.24 起**有线与无线是两套完全独立的判定**，证据源、阈值、宽限、复活条件都不共用。
+> 原因很简单：小米侧的**有线**在线列表是**及时**的，而**无线**列表有十几分钟延迟。
+
+### 有线（`judge_lan`）
+
+- **在线**：本拍在小米设备列表里（`online != 0`）
+- **下线**：不在列表 → 立刻判死，原因 `LAN_GONE`（文案「网线断开/不在列表」），
+  拍数由 `lan_miss` 控制（默认 1，即 1 拍即判）
+- **不参与**：ping、RSSI、信号阈值一律不参与有线判定（有线可能屏蔽 ICMP）
+- **回来**：重新出现在列表即视为回来；推不推由推送闸门决定
+- 收到 `DISASSOC` 而类型是有线 → 说明类型判错，自动纠正为无线并按无线规则走
+
+### 无线（`judge_wlan`）
+
+- **在线**：`ASSOC`/`AUTHORIZE` 事件；或 ping 通；或实时 RSSI 存在且高于阈值
+- **判死**（两条任一，且都必须连续 `probe_fail` 拍 ping 明确失败）：
+  - 信号低于 `rssi_thresh` → `WEAK`（信号弱）
+  - 实时 RSSI 通道明确没有它（且它历史上报过实时值）→ `SILENT`（未检测到）
+- **深睡手机**：RSSI 还在（高于阈值）时 ping 不通一律算休眠，不判死
+- **列表消失不算证据**：无线列表本身有延迟，缺席只在「列表也缺席 + ping 也失败」时才用
+- **没 ping 过就不判**：无 IP / 在 `probe_skip` / 本拍被并发上限轮空 → 绝不判死
+- **复活要求强证据**：只要这台设备「死过」，再回来必须有 ping 通 / 事件 / 信号高于阈值，
+  否则一直保持离线（避免一条 −94dBm 的边缘设备每 10 分钟刷一次上下线）
+
+### 推送与防抖
+
+- **墓碑** `tomb_ttl`（默认 1800 秒）：判死后重新计时，期间列表里还挂着不会复活；
+  墓碑过期时会把「判死过」先写进 `history.tsv`，避免它再过一会儿被当成全新设备推上线
+- **抖动窗口** `flap_window`（默认 1800 秒）：窗口内复活 → 只入表、不推送
+- **推送冷却** `notify_cooldown`（默认 900 秒）：同一设备的上/下线各最多推一次，其余只记日志
+- **不稳定设备**：24 小时内掉线 ≥3 次会被标记，之后只记日志 + 每天一条汇总
+- **探活降频** `ping_backoff`（默认 3）：小米侧连续失败这么多次的 MAC 降为每 5 轮才试一次
+- **日志限流**：同一设备「证据不足」这类日志 30 分钟最多一条，不刷屏
+- **换 MAC 合并** `group_window`（默认 600 秒）：同一备注别名下另一条 MAC 刚下线，
+  新出现的 MAC 视为同一台设备换 MAC，不推「新设备上线」
+- **别名匹配改为精确相等**：以前用子串匹配，备注「爸」会误匹配「爸2」，把真实下线静默掉了
+
+### 事件与队列
+
+- `ASSOC` 后紧跟的 `AUTHORIZE` 按 MAC 去重；小米侧钩子再按「同 MAC 同动作 5 秒」去抖
+- `DISASSOC` 先进挂起表，`event_grace` 秒内回连不报；被踢/拉黑用更短的 `silent_grace`
+- 宽限实际生效值 = `max(配置, probe_sec + 5)`，避免「宽限比探活周期还短」时形同虚设
 
 ---
 
@@ -206,11 +248,17 @@ GET /cgi-bin/cfg?k=KEY          →  iv=<秒>\npe=<0|1>
 ```text
 /tmp/mi-device-monitor/
   devices.tsv       在线表：mac since last ip name rssi
+  conn.tsv          连接方式：mac wlan/lan/unknown 来源 时间 曾无线
+  history.tsv       入场历史：mac 首见 最后上线 最后下线 24h掉线 窗口起点 抖动
   probe.tsv         探活账本：fail seen last_ok miss state rssi saw
-  off_pending.tsv   挂起中的下线
-  off_recent.tsv    墓碑（判死 10 分钟）
+  off_pending.tsv   挂起中的下线（仅无线）
+  off_recent.tsv    墓碑（tomb_ttl，默认 1800 秒）
+  notify_gate.tsv   推送闸门：mac 上次上线推送 上次下线推送
+  event_seen.tsv    收到过 Wi-Fi 事件的 MAC（7 天）
   rssi.tsv          小米侧实时 RSSI（90 秒左右有效）
   sysinfo           CPU/负载/内存/温度（小米侧上报，5 分钟有效）
+  mi_diag           小米侧 deauth / MLO / 网口断链计数（仅供诊断）
+  xiaomi_ver        小米侧脚本上报的版本
   fresh.tsv         本拍有实时 RSSI 的 MAC
   fresh_ever.tsv    历史上报过实时 RSSI 的 MAC
   monitor.log       运行日志（按等级过滤）
@@ -249,6 +297,9 @@ GET /cgi-bin/cfg?k=KEY          →  iv=<秒>\npe=<0|1>
 - **1.20** 路由状态改用 `/proc` 真实数据；汇总时间/内容可选；页面补回探活设置
 - **1.19** 探活周期由软路由 `/cgi-bin/cfg` 下发，改周期无需重推脚本
 - **1.18** 新设备（尤其有线）探活一拍内上线
+- **1.24** 有线/无线拆成两套独立判定（有线只看及时列表、无线只认信号+ping）；
+  入场防抖（history/墓碑/抖动窗口/推送冷却/换 MAC 合并）；小米侧脚本版本自检与 md5 校验；
+  修「未通：MAC MAC」重复、钉钉空返回静默丢失、<1 分钟显示 0 分
 - **1.17** 判死改用实时 RSSI，修「人走十几分钟才判死」
 - **1.16** 事件补 IP、同别名合并推送、有线立即下线、换链路抑制
 - **1.15** 修「上线推送两次」（事件上线后未清墓碑）

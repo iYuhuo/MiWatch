@@ -30,6 +30,21 @@ config main 'main'
 	# 弱于这个值 + ping 不通（连续 probe_fail 拍）就判「信号弱」下线。
 	# 0 = 关闭这条，退回「必须信号彻底消失」。
 	option rssi_thresh '-88'
+	# ── 1.24 判定策略（有线/无线分开）────────────────────────
+	# 有线：小米侧的在线列表是及时的，默认 1 拍即判；实测滞后才调到 2
+	option lan_miss '1'
+	# 无线：判死后进入墓碑，墓碑内的复活必须有强证据（ping 通/事件/信号高于阈值）
+	option tomb_ttl '1800'
+	# 判死后的「抖动窗口」：窗口内复活只入表不推送，避免反复上下线刷屏
+	option flap_window '1800'
+	# 同一设备上/下线推送的最小间隔（秒）；0=不限制。超出窗口的重复只记日志
+	option notify_cooldown '900'
+	# 同一备注别名下的多条 MAC 视为同一台设备换 MAC 的时间窗（秒）
+	option group_window '600'
+	# 每拍最多 ping 几台无线设备（分批轮转，不会因为超上限就永远不判）
+	option probe_cap '32'
+	# 连续失败几次以上的设备降频探活（仅小米侧脚本用）
+	option ping_backoff '3'
 	# 跳过探活的 MAC（手机/手表等休眠就断网的设备可加在这里）：
 	# list probe_skip 'aa:bb:cc:dd:ee:ff'
 

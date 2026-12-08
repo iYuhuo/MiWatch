@@ -22,7 +22,8 @@ const OPTS = [
 	'font_title', 'font_ok', 'font_fail', 'font_info', 'table_format',
 	'log_enable', 'log_max_kb', 'log_keep_days',
 	'event_enable', 'event_port', 'event_key', 'event_grace',
-	'probe_enable', 'probe_sec', 'probe_fail', 'silent_grace', 'rssi_thresh'
+	'probe_enable', 'probe_sec', 'probe_fail', 'silent_grace', 'rssi_thresh',
+	'lan_miss', 'tomb_ttl', 'flap_window', 'notify_cooldown', 'group_window', 'probe_cap'
 ];
 
 const FLAGS = [
@@ -51,7 +52,13 @@ const DEFAULTS = {
 	probe_sec: '20',
 	probe_fail: '3',
 	silent_grace: '30',
-	rssi_thresh: '-88'
+	rssi_thresh: '-88',
+	lan_miss: '1',
+	tomb_ttl: '1800',
+	flap_window: '1800',
+	notify_cooldown: '900',
+	group_window: '600',
+	probe_cap: '32'
 };
 
 function sq(s) {
@@ -175,7 +182,64 @@ function type_map() {
 	return rows;
 }
 
-/* ---- 读取 devices.tsv ---- */
+/* ---- 读连接方式（conn.tsv：worker 归一后的结论，优先于小米接口的 type）---- */
+
+function conn_map() {
+	let txt = readfile(RUNDIR + "/conn.tsv") ?? "";
+	let lines = split(txt, /\n/);
+	let rows = {};
+
+	for (let i = 0; i < length(lines); i++) {
+		let p = split(lines[i], /\t/);
+		if (length(p) < 2) continue;
+		let mac = lc(trim(p[0] ?? ""));
+		if (length(mac) == 0) continue;
+		rows[mac] = { conn: trim(p[1]), src: trim(p[2] ?? "") };
+	}
+
+	return rows;
+}
+
+/* ---- 读墓碑（最近判死的设备，页面上显示成「已判死 + 原因」）---- */
+
+function tomb_map() {
+	let txt = readfile(RUNDIR + "/off_recent.tsv") ?? "";
+	let lines = split(txt, /\n/);
+	let rows = {};
+	let now = time();
+
+	for (let i = 0; i < length(lines); i++) {
+		let p = split(lines[i], /\t/);
+		if (length(p) < 3) continue;
+		let mac = lc(trim(p[0] ?? ""));
+		if (length(mac) == 0) continue;
+		rows[mac] = {
+			ts: to_num(p[1]),
+			reason: trim(p[2]),
+			ip: trim(p[3] ?? "-"),
+			xname: trim(p[4] ?? ""),
+			age: now - to_num(p[1])
+		};
+	}
+
+	return rows;
+}
+
+/* ---- 判死原因 → 给人看的词（与 worker 的 reason_text 保持一致）---- */
+
+function reasonText(code) {
+	let c = trim(code ?? "");
+
+	if (c == 'LAN_GONE') return '有线：网线断开/不在列表';
+	if (c == 'WEAK') return '无线：信号弱 + 连续 ping 不通';
+	if (c == 'SILENT') return '无线：实时信号消失 + 连续 ping 不通';
+	if (c == 'GONE') return '未检测到';
+	if (c == 'KICK') return '被踢下线';
+	if (c == 'DISALLOW') return '被拒绝接入';
+	if (c == 'DISASSOC') return '断开';
+
+	return c;
+}
 
 function state_map() {
 	let txt = readfile(STATE) ?? "";
@@ -427,6 +491,8 @@ let ACTS = {
 			let st = state_map();
 			let am = alias_map();
 			let tm = type_map();
+			let cm = conn_map();
+			let km = tomb_map();
 			let pm = probe_map();
 			let gm = pend_map();
 			let now = time();
@@ -484,9 +550,12 @@ let ACTS = {
 					memo: am[r.mac] ?? "",
 					ip: r.ip,
 					online: online,
+					dead: false,
 					dur: human(dur),
 					live: human(now - r.last),
 					rssi: (length(r.rssi) > 0) ? r.rssi : ((pr != null) ? pr.rssi : ""),
+					conn: (cm[r.mac] != null) ? cm[r.mac].conn : "",
+					conn_src: (cm[r.mac] != null) ? cm[r.mac].src : "",
 					type: tm[r.mac] ?? "",
 					probe: pst,
 					reason: reason,
@@ -507,13 +576,49 @@ let ACTS = {
 					name: am[m],
 					xname: "",
 					memo: am[m],
-					ip: "",
+					ip: (km[mac] != null) ? km[mac].ip : "",
 					online: false,
+					dead: (km[mac] != null),
 					dur: "",
 					live: "",
 					rssi: "",
+					conn: (cm[mac] != null) ? cm[mac].conn : "",
+					conn_src: (cm[mac] != null) ? cm[mac].src : "",
+					type: tm[mac] ?? "",
 					probe: "",
-					reason: "",
+					reason: (km[mac] != null) ? reasonText(km[mac].reason) : "",
+					miss: 0,
+					fail: 0,
+					page: -1
+				});
+			}
+
+			/* 墓碑里还有、但既不在在线表也没有备注的设备：显示成「已判死」，
+			   省得那台 −94dBm 的机器一判死就从页面上消失，让人以为数据丢了 */
+			for (let m in km) {
+				let dup = false;
+
+				for (let i = 0; i < length(rows); i++)
+					if (rows[i].mac == m) { dup = true; break; }
+
+				if (st[m] != null || dup)
+					continue;
+				push(rows, {
+					mac: m,
+					name: km[m].xname != "" ? km[m].xname : m,
+					xname: km[m].xname,
+					memo: "",
+					ip: km[m].ip,
+					online: false,
+					dead: true,
+					dur: "",
+					live: "",
+					rssi: "",
+					conn: (cm[m] != null) ? cm[m].conn : "",
+					conn_src: (cm[m] != null) ? cm[m].src : "",
+					type: tm[m] ?? "",
+					probe: "",
+					reason: reasonText(km[m].reason),
 					miss: 0,
 					fail: 0,
 					page: -1
@@ -539,6 +644,29 @@ let ACTS = {
 		} catch (e) {
 			json_out({ ok: false, error: "" + e, rows: [] });
 		}
+	},
+
+	/* 诊断：两侧脚本版本、连接方式分布、小米侧驱动事件计数 */
+	act_diag: function() {
+		let out = trim(run("/usr/bin/mi-device-monitor diag 2>&1"));
+		let lines = split(out, /\n/);
+		let items = {};
+
+		for (let i = 0; i < length(lines); i++) {
+			let ln = trim(lines[i]);
+
+			if (length(ln) == 0)
+				continue;
+
+			let eq = index(ln, '=');
+
+			if (eq < 0)
+				continue;
+
+			items[trim(substr(ln, 0, eq))] = trim(substr(ln, eq + 1));
+		}
+
+		json_out({ ok: true, items: items });
 	},
 
 	/* 小米路由自身状态（CPU / 内存 / 运行时长 / WAN） */

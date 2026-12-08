@@ -19,8 +19,10 @@ fi
 printf 'Status: 204 No Content\r\n\r\n'
 
 # m = 逗号分隔的 MAC 名单，n = 台数，r = mac~rssi 实时信号（1.10 起，小米侧 hostapd 采集）
+# v = 小米侧脚本版本，wd/wm/lf = deauth / MLO / 网口断链计数（仅供页面诊断）
 if [ -x /usr/bin/mi-device-monitor ]; then
-	/usr/bin/mi-device-monitor alive "$(q m)" "$(q n)" "$(q r)" "$(q c)" "$(q ld)" "$(q mu)" "$(q mt)" "$(q tp)" >/dev/null 2>&1 &
+	/usr/bin/mi-device-monitor alive "$(q m)" "$(q n)" "$(q r)" "$(q c)" "$(q ld)" "$(q mu)" "$(q mt)" "$(q tp)" \
+		"$(q v)" "$(q lf)" "$(q wd)" "$(q wm)" >/dev/null 2>&1 &
 fi
 
 exit 0

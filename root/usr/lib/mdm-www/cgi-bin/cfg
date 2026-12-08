@@ -1,6 +1,6 @@
 #!/bin/sh
 # 软路由侧的探活参数下发：小米路由每拍拉一次，改了 probe_sec / probe_enable 不用重推脚本。
-# GET /cgi-bin/cfg?k=<密钥>  →  iv=<秒>\npe=<1|0>\n
+# GET /cgi-bin/cfg?k=<密钥>  →  iv=<秒>\npe=<1|0>\npb=<连续失败几次后降频>\n
 Q="${QUERY_STRING:-}"
 
 q() {
@@ -22,5 +22,10 @@ case "$IV" in ''|*[!0-9]*) IV=20 ;; esac
 PE=$(uci -q get mi-device-monitor.main.probe_enable 2>/dev/null)
 case "$PE" in 0) PE=0 ;; *) PE=1 ;; esac
 
-printf 'Content-Type: text/plain\r\nCache-Control: no-store\r\n\r\niv=%s\npe=%s\n' "$IV" "$PE"
+PB=$(uci -q get mi-device-monitor.main.ping_backoff 2>/dev/null)
+case "$PB" in ''|*[!0-9]*) PB=3 ;; esac
+[ "$PB" -ge 1 ] 2>/dev/null || PB=3
+[ "$PB" -le 20 ] 2>/dev/null || PB=20
+
+printf 'Content-Type: text/plain\r\nCache-Control: no-store\r\n\r\niv=%s\npe=%s\npb=%s\n' "$IV" "$PE" "$PB"
 exit 0

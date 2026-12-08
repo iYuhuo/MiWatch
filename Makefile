@@ -4,8 +4,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-mi-device-monitor
-PKG_VERSION:=1.23
-PKG_RELEASE:=8
+PKG_VERSION:=1.24
+PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=luci-app-mi-device-monitor contributors
 
@@ -27,6 +27,8 @@ define Package/$(PKG_NAME)/postinst
 [ -n "$${IPKG_INSTROOT}" ] || {
 	# 建事件接收用的 uhttpd 第二实例 + 生成密钥 + 迁移对账周期（幂等）
 	[ -x /usr/lib/mdm/setup-uhttpd.sh ] && /usr/lib/mdm/setup-uhttpd.sh
+	# 升级时把新增配置项补进 /etc/config（uci-defaults 只在首次安装时跑）
+	[ -x /etc/uci-defaults/90_luci-app-mi-device-monitor ] && /etc/uci-defaults/90_luci-app-mi-device-monitor 2>/dev/null
 	/etc/init.d/mi-device-monitor enable 2>/dev/null
 	/etc/init.d/mi-device-monitor start 2>/dev/null
 	rm -f /tmp/luci-indexcache.* 2>/dev/null

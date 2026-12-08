@@ -12,6 +12,14 @@ if uci -q show mi-device-monitor >/dev/null 2>&1; then
 	add_def probe_sec 20
 	add_def probe_fail 3
 	add_def silent_grace 30
+	# 1.24：有线/无线分开判定 + 防抖 + 推送闸门
+	add_def lan_miss 1
+	add_def tomb_ttl 1800
+	add_def flap_window 1800
+	add_def notify_cooldown 900
+	add_def group_window 600
+	add_def probe_cap 32
+	add_def ping_backoff 3
 	uci -q commit mi-device-monitor
 fi
 
