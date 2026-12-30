@@ -2,15 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 把 luci-app-mi-device-monitor 源码树打包成 OpenWrt 可安装的 .ipk（arch=all）。
-不需要 OpenWrt SDK：直接按 ipk 格式（ar 归档 + control.tar.gz + data.tar.gz）手工生成。
+不需要 OpenWrt SDK：生成包含 debian-binary、data.tar.gz 和 control.tar.gz 的 tar.gz 容器。
 
-用法:  python build_ipk.py
-输出:  luci-app-mi-device-monitor_1.8-r1_all.ipk
+用法:  python build_ipk.py [--output-dir 目录]
 
-注意：脚本按 tar.gz 容器生成（OpenWrt 24.10 的 opkg 只认这种）。
-官方打包路径以 build_ipk.sh（GNU tar）为准，本脚本用于没有 GNU tar 的环境。
+归档成员采用 tools/build_on_router.sh 的布局，本脚本用于没有 GNU tar 的环境。
 """
 
+import argparse
 import gzip
 import io
 import os
@@ -19,7 +18,7 @@ import time
 
 PKG = "luci-app-mi-device-monitor"
 VERSION = "1.24"
-RELEASE = "1"
+RELEASE = "4"
 ARCH = "all"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -54,9 +53,6 @@ FILE_MAP = [
 CONTROL = """Package: {pkg}
 Version: {ver}
 Depends: luci-base, curl, jq
-Conflicts: 
-Provides: 
-Source: 
 Section: luci
 Priority: optional
 Maintainer: luci-app-mi-device-monitor contributors
@@ -85,8 +81,6 @@ exit 0
 
 
 def add_dir(tar, arc_path):
-    if arc_path in (".", "./"):
-        return
     info = tarfile.TarInfo(arc_path)
     info.type = tarfile.DIRTYPE
     info.mode = 0o755
@@ -95,13 +89,15 @@ def add_dir(tar, arc_path):
     tar.addfile(info)
 
 
-def add_file(tar, src_path, arc_path, mode):
-    # 先补齐父目录条目（opkg 依赖目录节点）
+def add_file(tar, src_path, arc_path, mode, dirs):
+    # 每个父目录只写一次，与从暂存目录直接运行 tar 的布局一致。
     parts = arc_path.strip("/").split("/")[:-1]
     acc = "."
     for p in parts:
         acc = acc + "/" + p
-        add_dir(tar, acc)
+        if acc not in dirs:
+            add_dir(tar, acc)
+            dirs.add(acc)
 
     info = tarfile.TarInfo("." + arc_path)
     info.size = os.path.getsize(src_path)
@@ -127,13 +123,12 @@ def tar_bytes(build):
 
 
 def ipk_container(control_gz, data_gz):
-    """OpenWrt 24.10 的 opkg 要求 .ipk 是 gzip 压缩的 tar，
-    内含 ./debian-binary、./control.tar.gz、./data.tar.gz（ar 格式会被判 Malformed）"""
+    """用路由器端脚本相同的顺序和文件名组装外层 tar.gz。"""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tar:
-        for arc, body in (("./debian-binary", b"2.0\n"),
-                          ("./data.tar.gz", data_gz),
-                          ("./control.tar.gz", control_gz)):
+        for arc, body in (("debian-binary", b"2.0\n"),
+                          ("data.tar.gz", data_gz),
+                          ("control.tar.gz", control_gz)):
             info = tarfile.TarInfo(arc)
             info.size, info.mode, info.mtime = len(body), 0o644, 0
             info.uname = info.gname = "root"
@@ -142,6 +137,10 @@ def ipk_container(control_gz, data_gz):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    parser.add_argument("--output-dir", default=HERE, help="输出目录（默认为脚本所在目录）")
+    args = parser.parse_args()
+
     files = []
     for src, arc, mode, _conf in FILE_MAP:
         p = os.path.join(PKG_DIR, src)
@@ -153,6 +152,7 @@ def main():
 
     # control.tar.gz
     def build_control(tar):
+        add_dir(tar, ".")
         info = tarfile.TarInfo("./control")
         body = CONTROL.format(pkg=PKG, ver=VERSION + "-r" + RELEASE,
                               arch=ARCH, size=total).encode()
@@ -171,13 +171,17 @@ def main():
 
     # data.tar.gz
     def build_data(tar):
+        add_dir(tar, ".")
+        dirs = {"."}
         for src, arc, mode in files:
-            add_file(tar, src, arc, mode)
+            add_file(tar, src, arc, mode, dirs)
 
     ipk = ipk_container(tar_bytes(build_control), tar_bytes(build_data))
 
     name = "%s_%s-r%s_%s.ipk" % (PKG, VERSION, RELEASE, ARCH)
-    out_path = os.path.join(HERE, name)
+    out_dir = os.path.abspath(args.output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, name)
     with open(out_path, "wb") as f:
         f.write(ipk)
 

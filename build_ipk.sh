@@ -10,7 +10,7 @@ OUT=${2:-$SELF_DIR}
 
 PKG=luci-app-mi-device-monitor
 VER=1.24
-REL=1
+REL=4
 ARCH=all
 
 W=$(mktemp -d)
@@ -39,6 +39,8 @@ cat > "$W/control/postinst" <<'EOF'
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 # 建事件接收用的 uhttpd 第二实例 + 生成密钥 + 迁移对账周期（幂等）
 [ -x /usr/lib/mdm/setup-uhttpd.sh ] && /usr/lib/mdm/setup-uhttpd.sh
+# 升级时补齐新增配置项
+[ -x /etc/uci-defaults/90_luci-app-mi-device-monitor ] && /etc/uci-defaults/90_luci-app-mi-device-monitor 2>/dev/null
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
 /etc/init.d/rpcd reload 2>/dev/null
 /etc/init.d/uhttpd restart 2>/dev/null

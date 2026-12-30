@@ -4,7 +4,13 @@
 Q="${QUERY_STRING:-}"
 
 q() {
-	echo "$Q" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1
+	local v
+	v=$(printf '%s\n' "$Q" | awk -v key="$1" '
+		function hexval(s, i, n, c) { n=0; for (i=1;i<=length(s);i++) { c=index("0123456789abcdef",tolower(substr(s,i,1)))-1; if(c<0)return -1; n=n*16+c } return n }
+		BEGIN { FS="&" }
+		{ for(i=1;i<=NF;i++) { p=index($i,"="); if(!p || substr($i,1,p-1)!=key)continue; s=substr($i,p+1); out=""; for(j=1;j<=length(s);j++){ c=substr(s,j,1); if(c=="+")out=out " "; else if(c=="%"&&j+2<=length(s)&&(h=hexval(substr(s,j+1,2)))>=0){out=out sprintf("%c",h);j+=2} else out=out c } printf "%s",out; exit } }')
+	[ ${#v} -le 256 ] || v=''
+	printf '%s' "$v"
 }
 
 KEY=$(uci -q get mi-device-monitor.main.event_key 2>/dev/null)

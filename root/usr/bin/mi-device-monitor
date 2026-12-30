@@ -1274,7 +1274,7 @@ _do_check() {
 
 	# 首次运行：只建基线，不推送
 	if [ ! -f "$STATE" ]; then
-		awk -v t="$now" 'BEGIN{OFS="\t"} { print $1, t, t, $2, $3, $4 }' "$cur" > "$STATE"
+		awk -F'\t' -v t="$now" 'BEGIN{OFS="\t"} { print $1, t, t, $2, $3, $4 }' "$cur" > "$STATE"
 		awk -F'\t' -v t="$now" 'BEGIN{OFS="\t"} { print $1, t, t, 0, 0, t, 0 }' "$cur" > "$HIST"
 		date +%s > "$RUNDIR/last_check"
 		log "首次运行：已记录 $(wc -l < "$STATE") 台在线设备作为基线（本轮不推送，之后的上线/下线才提醒）"
@@ -2103,29 +2103,10 @@ cmd_alive() {
 
 	mkdir -p "$RUNDIR" 2>/dev/null
 
-	# 心跳先记：脚本本身是活的
-	date +%s > "$ARP_HB"
-
-	# 小米侧这一轮什么都没探到（ARP 表空的瞬间、或全部降频轮空）：
-	# 这是「没有证据」，不是「全部不通」。照旧写 0 会被当成 ping 失败，
-	# 反而可能把无线设备误判死，所以这一轮直接不覆盖名单。
-	if [ -z "$csv" ] && [ "${n:-0}" = "0" ]; then
-		if [ -n "$ver" ]; then
-			printf '%s' "$ver" > "$MIVER" 2>/dev/null
-		fi
-		log_throttled "alive:empty" 1800 && \
-			log "小米侧探活上报：本轮没有探到任何设备（ARP 表为空或降频轮空），不作为证据"
-		return 0
-	fi
-
-	: > "$ARP_OK" 2>/dev/null
-	for m in $(echo "${csv:-}" | tr ',' ' ' | tr 'A-Z' 'a-z'); do
-		mac_ok "$m" && echo "$m" >> "$ARP_OK"
-	done
-
-	if [ -n "$ver" ]; then
-		printf '%s' "$ver" > "$MIVER" 2>/dev/null
-	fi
+	# 版本属于本次心跳；不要用旧缓存为没有版本号的上报背书。
+	case "$ver" in [0-9]* ) case "$ver" in *[!0-9.]* ) ver='' ;; esac ;; *) ver='' ;; esac
+	printf '%s' "$ver" 2>/dev/null > "$MIVER" || return 1
+	date +%s 2>/dev/null > "$ARP_HB" || return 1
 	if [ -n "$lf$wd$wm" ]; then
 		printf 'deauth=%s\nmlo=%s\nlinkdown=%s\nts=%s\n' \
 			"${wd:-0}" "${wm:-0}" "${lf:-0}" "$(date +%s)" > "$MIDIAG" 2>/dev/null
@@ -2141,6 +2122,24 @@ cmd_alive() {
 		: > "$RSSI" 2>/dev/null
 	fi
 
+	if [ -n "$c$ld$mu$mt$tp" ]; then
+		printf 'cpu=%s\nload=%s\nmem=%s\nmt=%s\ntemp=%s\nts=%s\n' \
+			"$c" "$ld" "$mu" "$mt" "$tp" "$(date +%s)" > "$SYSNFO" 2>/dev/null
+	fi
+
+	# 没有 ping 成功名单不等于全部失败；保留上一拍的 ping 证据。
+	# 独立采集的实时 RSSI 和路由器指标仍然要刷新。
+	if [ -z "$csv" ] && [ "${n:-0}" = "0" ]; then
+		log_throttled "alive:empty" 1800 && \
+			log "小米侧探活上报：本轮无 ping 成功名单，不覆盖上次 ping 证据"
+		return 0
+	fi
+
+	: > "$ARP_OK" 2>/dev/null
+	for m in $(echo "${csv:-}" | tr ',' ' ' | tr 'A-Z' 'a-z'); do
+		mac_ok "$m" && echo "$m" >> "$ARP_OK"
+	done
+
 	# 本轮报活的给 1；上一轮活、这一轮没报的给 0（只保留一次，不反复刷 0）
 	{
 		awk -F'\t' 'BEGIN{OFS="\t"} $1 != "" { print $1, 1 }' "$ARP_OK" 2>/dev/null
@@ -2152,11 +2151,6 @@ cmd_alive() {
 	} | awk -F'\t' 'BEGIN{OFS="\t"} !seen[$1]++ { print }' > "$RUNDIR/pres_arp.new" 2>/dev/null
 
 	mv "$RUNDIR/pres_arp.new" "$RUNDIR/pres_arp.tsv" 2>/dev/null
-
-	if [ -n "$c$ld$mu$mt$tp" ]; then
-		printf 'cpu=%s\nload=%s\nmem=%s\nmt=%s\ntemp=%s\nts=%s\n' \
-			"$c" "$ld" "$mu" "$mt" "$tp" "$(date +%s)" > "$SYSNFO" 2>/dev/null
-	fi
 
 	# 这一拍「在线表里有、但没 ping 通」的是谁
 	: > "$RUNDIR/probe_missing.tsv" 2>/dev/null
@@ -2553,7 +2547,11 @@ cmd_diag() {
 	echo "tomb=$(trim_num "$(wc -l < "$TOMB" 2>/dev/null)")"
 	echo "pend=$(trim_num "$(wc -l < "$PEND" 2>/dev/null)")"
 	echo "flap=$(awk -F'\t' '$7 == 1 { n++ } END { print n + 0 }' "$HIST" 2>/dev/null)"
-	echo "rssi_live=$(trim_num "$(wc -l < "$RSSI" 2>/dev/null)")"
+	if [ -f "$RSSI" ]; then
+		echo "rssi_live=$(trim_num "$(wc -l 2>/dev/null < "$RSSI")")"
+	else
+		echo 'rssi_live=0'
+	fi
 	sed -n 's/^deauth=/mi_deauth=/p; s/^mlo=/mi_mlo=/p; s/^linkdown=/mi_linkdown=/p' "$MIDIAG" 2>/dev/null
 	return 0
 }

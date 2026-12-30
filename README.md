@@ -19,7 +19,7 @@
 - **有线设备**：列表消失一拍即判下线，新设备一拍内上线
 - **每日汇总**：时间可选（时:分），内容可选（设备清单 / 路由状态）
 - **路由状态**：真实 CPU 使用率、负载、内存、温度、运行时长（读 `/proc` 与 thermal）
-- **自愈**：小米 `/etc` 是内存盘，`ensure.sh` 每分钟从 `/data/mdm` 补回
+- **可选定时自愈**：小米 `/etc` 是内存盘，可用 cron 每分钟调用 `ensure.sh`，从 `/data/mdm` 补回钩子和探活进程
 - **页面**：设备表、信号、备注、日志等级筛选、外观配色
 - **一键部署**：`deploy_gui.py` 自动装 ipk、推小米侧脚本、自检
 
@@ -99,15 +99,20 @@ sh build_ipk.sh
 make
 ```
 
-> Windows 上用 Python `tarfile` 打的包在部分 `opkg` 上会 segfault。
-> 推荐把源码推到软路由上用 `tools/build_on_router.sh` 现场打包：
+> 旧版 Python 打包器生成的包在部分设备上安装时曾出现段错误。如果要保留旧包做对照，
+> 可用 `python build_ipk.py --output-dir dist` 输出到新目录。若仍失败，可把源码推到软路由上，
+> 用 `tools/build_on_router.sh` 现场打包：
 
 ```bash
-ssh root@软路由 'rm -rf /tmp/stage && mkdir -p /tmp/stage/src'
-scp -r root ucode root@软路由:/tmp/stage/src/
-scp tools/build_on_router.sh root@软路由:/tmp/stage/build.sh
-ssh root@软路由 'sh /tmp/stage/build.sh'
-ssh root@软路由 'opkg install /tmp/stage/mdm-*.ipk'
+router='root@软路由'
+stage=$(ssh "$router" 'umask 077; mktemp -d /tmp/mdm-deploy.XXXXXXXX') || exit 1
+case "$stage" in /tmp/mdm-deploy.????????) ;; *) exit 1 ;; esac
+case "${stage#/tmp/mdm-deploy.}" in *[!a-zA-Z0-9]*) exit 1 ;; esac
+trap 'ssh "$router" "rm -rf $stage"' EXIT
+ssh "$router" "mkdir '$stage/src'" &&
+scp -r root ucode "$router:$stage/src/" &&
+scp tools/build_on_router.sh "$router:$stage/build.sh" &&
+ssh "$router" "sh '$stage/build.sh' '$stage' && opkg install '$stage/mdm-1.24.ipk'"
 ```
 
 ### 方式二：deploy_gui.py（推荐）
@@ -116,11 +121,11 @@ ssh root@软路由 'opkg install /tmp/stage/mdm-*.ipk'
 python deploy_gui.py
 ```
 
-四个页签：
+页签分为连接检查、部署、参数和状态：
 
 | 页签 | 内容 |
 |---|---|
-| 连接 | 两台路由的 IP / SSH 端口 / 账号密码、ipk、本机地址 |
+| 1 连接检查 | 分别检测两台 SSH；首次或指纹变化时显示指纹，可选择接受或取消，配置变化后必须重验 |
 | 部署 | 一键部署 / 只装软路由 / 只推小米脚本 / 自检 |
 | 参数 | 事件端口·密钥·宽限；探活周期·阈值·静默宽限；保存后自动重启并按需重推脚本 |
 | 状态 | 插件版本、服务状态、在线设备与实时信号 |
@@ -134,6 +139,18 @@ python deploy_gui.py --cli \
 ```
 
 脚本会：软路由装 ipk → 读事件密钥 → 生成并推送小米侧钩子/探活/自愈 → 自检。
+每次部署只使用自己的 `/tmp/mdm-deploy.*` 暂存目录；无论部署成功或报错，工具都会尝试清理本次目录。
+
+如果已在 iStore 手动安装 IPK，只需要在部署页点「只推小米脚本」（不重装软路由插件）。
+部署页的「小米侧定时自愈」默认保持现状，也可显式启用或关闭项目生成的每分钟 cron 条目。
+也可独立启用「小米侧开机启动」：安装本插件的防火墙 include，加载防火墙时启动监控，
+不覆盖其他 include、不主动重启防火墙。使用 `--xiaomi-boot keep|enable|disable`（三选一）也可设置。
+如果选择开机启动但关闭 cron，开机仍会尝试启动监控，但运行中意外退出不再由 cron 拉起。
+命令行也可使用 `--xiaomi-watchdog keep|enable|disable`（三选一）。
+普通 LuCI IPK 不自带 iStore 商店应用元数据；可在「服务 → 小米设备监控」打开页面，
+用 `opkg status luci-app-mi-device-monitor` 确认软件包是否登记为已安装。
+所有部署动作必须先通过连接页 SSH 检查。主机指纹变化时，工具只显示旧/新指纹，
+用户确认并选择接受后才替换该主机记录；取消不会修改 SSH 信任记录。
 
 ---
 
@@ -314,4 +331,3 @@ GET /cgi-bin/cfg?k=KEY          →  iv=<秒>\npe=<0|1>
 ## 许可
 
 [MIT](LICENSE)
-

@@ -9,6 +9,8 @@ PORT=$(uci -q get mi-device-monitor.main.event_port 2>/dev/null)
 case "$PORT" in
 	''|*[!0-9]*) PORT=5199 ;;
 esac
+[ "$PORT" -ge 1024 ] 2>/dev/null || PORT=5199
+[ "$PORT" -le 65535 ] 2>/dev/null || PORT=5199
 
 if ! uci -q get uhttpd.mdm_event >/dev/null 2>&1; then
 	uci -q set uhttpd.mdm_event=uhttpd

@@ -74,11 +74,16 @@ case "$ACTION" in
 		;;
 esac
 
-# URL 里不能有空格：主机名与事件原文的空格一律换成下划线
-NM=$(echo "$NM" | tr ' ' '_' | tr -d '\r\n')
-EV=$(echo "$EVENT" | tr ' ' '_' | tr -d '\r\n')
+# 用 curl 自带的 URL 编码，保留空格、中文、&、=、% 等原始内容
+NM=$(printf '%s' "$NM" | tr -d '\r\n')
+EV=$(printf '%s' "$EVENT" | tr -d '\r\n')
 
 # 后台发，2 秒超时；绝不让一次网络卡顿拖住 iwevent 管道
-curl -s -m 2 -o /dev/null "http://$H:$P/cgi-bin/ev?k=$K&v=$V&m=$STA&a=$ACTION&i=$DEVNAME&ip=$IP&nm=$NM&e=$EV" </dev/null >/dev/null 2>&1 &
+curl -s -m 2 -G -o /dev/null \
+	--data-urlencode "k=$K" --data-urlencode "v=$V" \
+	--data-urlencode "m=$STA" --data-urlencode "a=$ACTION" \
+	--data-urlencode "i=$DEVNAME" --data-urlencode "ip=$IP" \
+	--data-urlencode "nm=$NM" --data-urlencode "e=$EV" \
+	"http://$H:$P/cgi-bin/ev" </dev/null >/dev/null 2>&1 &
 
 exit 0

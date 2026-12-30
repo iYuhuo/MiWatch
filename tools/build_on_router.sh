@@ -2,7 +2,7 @@
 # 在路由器上用 tar 现场组装 1.10 的 ipk（避开 Windows Python tarfile 打包导致 opkg segfault 的问题）
 set -e
 
-S=/tmp/stage
+S=${1:-/tmp/stage}
 cd "$S"
 
 # ── 1) payload ────────────────────────────────────────
@@ -53,7 +53,7 @@ SIZE=$(du -sb rootfs 2>/dev/null | awk '{print $1}')
 
 cat > control/control <<EOF
 Package: luci-app-mi-device-monitor
-Version: 1.24-r1
+Version: 1.24-r4
 Depends: luci-base, curl, jq
 Section: luci
 Priority: optional

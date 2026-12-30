@@ -6,7 +6,13 @@
 Q="${QUERY_STRING:-}"
 
 q() {
-	echo "$Q" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1
+	local v
+	v=$(printf '%s\n' "$Q" | awk -v key="$1" '
+		function hexval(s, i, n, c) { n=0; for (i=1;i<=length(s);i++) { c=index("0123456789abcdef",tolower(substr(s,i,1)))-1; if(c<0)return -1; n=n*16+c } return n }
+		BEGIN { FS="&" }
+		{ for(i=1;i<=NF;i++) { p=index($i,"="); if(!p || substr($i,1,p-1)!=key)continue; s=substr($i,p+1); out=""; for(j=1;j<=length(s);j++){ c=substr(s,j,1); if(c=="+")out=out " "; else if(c=="%"&&j+2<=length(s)&&(h=hexval(substr(s,j+1,2)))>=0){out=out sprintf("%c",h);j+=2} else out=out c } printf "%s",out; exit } }')
+	[ ${#v} -le 4096 ] || v=''
+	printf '%s' "$v"
 }
 
 KEY=$(uci -q get mi-device-monitor.main.event_key 2>/dev/null)
@@ -16,13 +22,29 @@ if [ -z "$KEY" ] || [ "$(q k)" != "$KEY" ]; then
 	exit 0
 fi
 
-printf 'Status: 204 No Content\r\n\r\n'
-
 # m = 逗号分隔的 MAC 名单，n = 台数，r = mac~rssi 实时信号（1.10 起，小米侧 hostapd 采集）
 # v = 小米侧脚本版本，wd/wm/lf = deauth / MLO / 网口断链计数（仅供页面诊断）
-if [ -x /usr/bin/mi-device-monitor ]; then
-	/usr/bin/mi-device-monitor alive "$(q m)" "$(q n)" "$(q r)" "$(q c)" "$(q ld)" "$(q mu)" "$(q mt)" "$(q tp)" \
-		"$(q v)" "$(q lf)" "$(q wd)" "$(q wm)" >/dev/null 2>&1 &
+M=$(q m)
+R=$(q r)
+case "$M$R" in
+	*[!0-9A-Fa-f:~,.-]*)
+		printf 'Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid probe payload\n'
+		exit 0
+		;;
+esac
+case "$M" in
+	*[!0-9A-Fa-f:,]*)
+		printf 'Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid MAC list\n'
+		exit 0
+		;;
+esac
+
+# 等 worker 落盘后才确认，不能让 CGI 退出或校验失败伪装成 204。
+if /usr/bin/mi-device-monitor alive "$M" "$(q n)" "$R" "$(q c)" "$(q ld)" "$(q mu)" "$(q mt)" "$(q tp)" \
+	"$(q v)" "$(q lf)" "$(q wd)" "$(q wm)" >/dev/null 2>&1; then
+	printf 'Status: 204 No Content\r\n\r\n'
+else
+	printf 'Status: 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nProbe handler failed\n'
 fi
 
 exit 0

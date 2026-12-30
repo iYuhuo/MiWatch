@@ -102,7 +102,7 @@
 			</div>
 			<div class="mdm-actions">
 				<button class="mdm-btn mdm-ghost" id="mdm-rssi-refresh">刷新</button>
-				<span class="mdm-hint">探活周期/阈值/宽限、事件通道、小米侧脚本都在桌面工具 deploy_gui.py 的「参数」页里改，这里只显示当前状态。</span>
+				<span class="mdm-hint">参数可以在下面修改；首次安装小米侧脚本请用桌面工具的「只推小米脚本」。</span>
 			</div>
 		</div>
 
@@ -217,7 +217,7 @@
 			<div class="mdm-colorbar">
 				<input type="color" id="ui_color" value="#2a7de1">
 				<div class="mdm-swatches" id="mdm-swatches"></div>
-				<button class="mdm-btn mdm-ghost" id="mdm-color-reset">恢复默认</button>
+				<button class="mdm-btn mdm-ghost" id="mdm-color-reset">跟随系统主题</button>
 			</div>
 			<div class="mdm-preview">
 				<button class="mdm-btn mdm-primary">主按钮</button>
@@ -225,7 +225,7 @@
 				<span class="mdm-tag off">离线</span>
 				<input class="mdm-search" placeholder="输入框示例">
 			</div>
-			<p class="mdm-hint">这里的颜色只影响这个页面本身。</p>
+			<p class="mdm-hint" id="mdm-color-mode">默认跟随 LuCI 主题；自选颜色只影响本页的强调样式。</p>
 		</div>
 
 		<div class="mdm-card">
@@ -253,23 +253,18 @@
 
 <style>
 #mdm {
-	--mdm-accent: #2a7de1;
-	padding: 34px 0 24px;
+	--mdm-accent: var(--primary, var(--accent-color, var(--accent, currentColor)));
+	--mdm-line: rgba(128,128,128,.45);
+	--mdm-surface: rgba(128,128,128,.14);
+	--mdm-hover: rgba(128,128,128,.23);
+	min-width: 0;
+	max-width: 100%;
+	padding: 12px 0 20px;
 	color: inherit;
-	font-size: 14px;
-	position: relative;
-	z-index: 1;
 }
-/* 头部：一张白卡片，标题 + 状态两行；不透明的底色保证不会和主题绿色标题栏糊在一起 */
+/* 标题直接放在主题内容区，不模拟另一张独立卡片。 */
 #mdm .mdm-hero {
-	display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-	margin: 10px 0 14px;
-	padding: 12px 16px;
-	background: #fff;
-	border: 1px solid rgba(128,128,128,.18);
-	border-left: 4px solid var(--mdm-accent);
-	border-radius: 10px;
-	box-shadow: 0 1px 4px rgba(0,0,0,.07);
+	margin: 0 0 14px;
 }
 #mdm .mdm-hero-txt { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 /* 标题不套主题给 h2 的白底卡片，只当普通文字 */
@@ -277,27 +272,29 @@
 	margin: 0 !important; padding: 0 !important;
 	background: transparent !important; border: none !important;
 	border-radius: 0 !important; box-shadow: none !important;
-	font-size: 19px !important; font-weight: 700 !important;
-	line-height: 1.3 !important; color: var(--mdm-accent) !important;
+	font-size: clamp(1.1rem, 2.5vw, 1.35rem) !important; font-weight: 650 !important;
+	line-height: 1.35 !important; color: inherit !important;
 	text-shadow: none !important;
 }
-#mdm .mdm-top-sub { display: flex; align-items: center; gap: 6px; }
-#mdm .mdm-top-state { font-size: 13px; opacity: .85; }
+#mdm .mdm-top-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+#mdm .mdm-top-state { font-size: .875em; min-width: 0; overflow-wrap: anywhere; }
 #mdm .mdm-spacer { flex: 1; }
-#mdm .mdm-dot { width: 9px; height: 9px; border-radius: 50%; background: #999; }
+#mdm .mdm-dot { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; background: #999; }
 #mdm .mdm-dot.on { background: #2ecc71; box-shadow: 0 0 0 3px rgba(46,204,113,.18); }
 #mdm .mdm-dot.off { background: #e74c3c; box-shadow: 0 0 0 3px rgba(231,76,60,.16); }
-#mdm .mdm-ver { margin-left: 8px; font-size: 12px; padding: 1px 8px; border-radius: 10px;
-	border: 1px solid rgba(128,128,128,.45); opacity: .8; }
+#mdm .mdm-ver { white-space: nowrap; font-size: .8em; padding: 1px 7px; border-radius: 10px;
+	border: 1px solid var(--mdm-line); }
 
-#mdm .mdm-tabs { display: flex; gap: 4px; border-bottom: 1px solid rgba(128,128,128,.28); margin-bottom: 14px; }
+#mdm .mdm-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid rgba(128,128,128,.28); margin-bottom: 14px; }
 #mdm .mdm-tab {
-	padding: 9px 16px; border: none; background: transparent; color: inherit;
-	font-size: 14px; cursor: pointer; opacity: .7;
-	border-bottom: 2px solid transparent;
+	appearance: none; margin: 0; min-height: 36px;
+	padding: 7px 12px; border: 1px solid transparent; border-radius: 5px 5px 0 0;
+	background: transparent; color: inherit; font: inherit; cursor: pointer;
+	border-bottom-width: 2px; white-space: nowrap; box-shadow: none;
 }
-#mdm .mdm-tab.active { opacity: 1; font-weight: 600; border-bottom-color: var(--mdm-accent); color: var(--mdm-accent); }
-#mdm .mdm-tab:hover { opacity: 1; }
+#mdm .mdm-tab.active { font-weight: 700; background: var(--mdm-surface); border-bottom-color: currentColor;
+	border-bottom-color: var(--mdm-accent); }
+#mdm .mdm-tab:hover { background: var(--mdm-hover); }
 
 #mdm .mdm-pane { display: block; }
 #mdm .mdm-hide { display: none; }
@@ -314,7 +311,7 @@
 	margin-bottom: 12px; padding-bottom: 8px;
 	border-bottom: 1px solid rgba(128,128,128,.18);
 }
-#mdm .mdm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 16px; }
+#mdm .mdm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 10px 16px; }
 #mdm .mdm-field { display: flex; flex-direction: column; gap: 4px; }
 #mdm .mdm-field > span { font-size: 12px; opacity: .72; }
 #mdm .mdm-wide { grid-column: 1 / -1; }
@@ -335,27 +332,34 @@
 #mdm .mdm-inline input { width: 62px; padding: 5px 8px; }
 #mdm .mdm-hint { font-size: 12px; opacity: .62; margin: 8px 0 4px; line-height: 1.6; }
 #mdm .mdm-btn {
-	padding: 7px 14px; border: 1px solid rgba(128,128,128,.35); border-radius: 6px;
-	background: rgba(128,128,128,.14); color: inherit; font-size: 13px; cursor: pointer;
+	appearance: none; display: inline-flex; align-items: center; justify-content: center;
+	min-height: 36px; max-width: 100%; margin: 0; padding: 6px 12px;
+	border: 1px solid var(--mdm-line); border-radius: 6px;
+	background: var(--mdm-surface); color: inherit; font: inherit; line-height: 1.35;
+	text-align: center; text-shadow: none; box-shadow: none; cursor: pointer;
 }
-#mdm .mdm-btn:hover { background: rgba(128,128,128,.24); }
-#mdm .mdm-ghost { background: transparent; }
-#mdm .mdm-primary { background: var(--mdm-accent); border-color: var(--mdm-accent); color: #fff; font-weight: 600; }
-#mdm .mdm-search {
-	width: 220px; padding: 5px 9px; border: 1px solid rgba(128,128,128,.35);
+#mdm .mdm-btn:hover:not(:disabled) { background: var(--mdm-hover); }
+#mdm .mdm-btn:disabled { opacity: .6; cursor: not-allowed; }
+#mdm .mdm-primary { border-color: currentColor; border-color: var(--mdm-accent); font-weight: 700; }
+#mdm .mdm-btn:focus-visible, #mdm .mdm-tab:focus-visible, #mdm input:focus-visible, #mdm select:focus-visible {
+	outline: 2px solid currentColor; outline-offset: 2px;
+}
+#mdm .mdm-toolbar .mdm-search {
+	width: 220px; max-width: 100%; padding: 5px 9px; border: 1px solid var(--mdm-line);
 	border-radius: 6px; background: transparent; color: inherit; font-size: 13px; font-weight: 400;
 }
 #mdm .mdm-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
-#mdm .mdm-table-wrap { overflow-x: auto; }
+#mdm .mdm-table-wrap { min-width: 0; max-width: 100%; overflow-x: auto; }
 #mdm table { width: 100%; border-collapse: collapse; font-size: 13px; }
+#mdm #pane-dev table { min-width: 690px; }
 #mdm th { text-align: left; font-weight: 600; font-size: 12px; padding: 8px; border-bottom: 1px solid rgba(128,128,128,.25); white-space: nowrap; }
 #mdm td { padding: 6px 8px; border-bottom: 1px solid rgba(128,128,128,.12); vertical-align: middle; }
 #mdm tr:hover td { background: rgba(128,128,128,.07); }
 #mdm .mdm-mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; opacity: .85; }
 #mdm .mdm-spd { font-size: 12px; opacity: .9; white-space: nowrap; }
 #mdm .mdm-tag { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px; border: 1px solid rgba(128,128,128,.35); }
-#mdm .mdm-tag.on { color: #12a150; border-color: rgba(18,161,80,.5); background: rgba(18,161,80,.12); }
-#mdm .mdm-tag.off { opacity: .68; }
+#mdm .mdm-tag.on { border-color: #16834f; background: rgba(22,131,79,.12); }
+#mdm .mdm-tag.off { border-style: dashed; }
 #mdm .mdm-empty { text-align: center; opacity: .6; padding: 18px 0; }
 #mdm td input.memo {
 	width: 100%; box-sizing: border-box; padding: 5px 8px; font-size: 13px;
@@ -391,8 +395,8 @@
 }
 #mdm .mdm-colorbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0 4px; }
 #mdm input[type=color] { width: 52px; height: 32px; padding: 0; border: 1px solid rgba(128,128,128,.35); border-radius: 6px; background: transparent; cursor: pointer; }
-#mdm .mdm-swatches { display: flex; gap: 6px; }
-#mdm .mdm-swatch { width: 22px; height: 22px; border-radius: 50%; border: 1px solid rgba(128,128,128,.35); cursor: pointer; }
+#mdm .mdm-swatches { display: flex; flex-wrap: wrap; gap: 6px; }
+#mdm .mdm-swatch { width: 28px; height: 28px; padding: 0; border-radius: 50%; border: 1px solid var(--mdm-line); cursor: pointer; }
 #mdm .mdm-preview { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
 #mdm .mdm-footer {
 	display: flex; align-items: center; gap: 12px;
@@ -401,6 +405,15 @@
 #mdm .mdm-msg { font-size: 13px; }
 #mdm .mdm-msg.ok { color: #12a150; }
 #mdm .mdm-msg.err { color: #e74c3c; }
+@media (max-width: 600px) {
+	#mdm { padding-top: 6px; }
+	#mdm .mdm-tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(5.3em, 1fr)); }
+	#mdm .mdm-tab, #mdm .mdm-btn { min-height: 44px; }
+	#mdm .mdm-tab { padding: 6px; }
+	#mdm .mdm-toolbar .mdm-search { flex-basis: 100%; }
+	#mdm .mdm-footer { flex-wrap: wrap; }
+	#mdm .mdm-card { padding: 10px; }
+}
 </style>
 
 <script>
@@ -408,7 +421,7 @@
 	var BASE = location.pathname.replace(/\/+$/, '');
 	var ROWS = [];
 	var META = null;
-	var DEFAULT_COLOR = '#2a7de1';
+	var uiColor = 'auto';
 
 	function $(id) { return document.getElementById(id); }
 
@@ -428,7 +441,10 @@
 	function api(act, data) {
 		var q = data ? ('?' + qs(data)) : '';
 		return fetch(BASE + '/' + act + q, { credentials: 'same-origin' })
-			.then(function(r) { return r.json(); });
+			.then(function(r) {
+				if (!r.ok) throw new Error('HTTP ' + r.status);
+				return r.json();
+			});
 	}
 
 	function msg(t, bad) {
@@ -440,8 +456,14 @@
 
 	/* ---- 主题色 ---- */
 	function applyColor(c) {
-		if (!c) c = DEFAULT_COLOR;
-		$('mdm').style.setProperty('--mdm-accent', c);
+		var custom = /^#[0-9a-fA-F]{6}$/.test(c || '');
+		uiColor = custom ? c : 'auto';
+		if (custom) $('mdm').style.setProperty('--mdm-accent', c);
+		else $('mdm').style.removeProperty('--mdm-accent');
+		$('ui_color').value = custom ? c : '#2a7de1';
+		$('mdm-color-mode').textContent = custom
+			? '当前使用自选强调色；可点击「跟随系统主题」恢复。'
+			: '当前跟随 LuCI 主题。';
 	}
 
 	var PRESETS = ['#2a7de1', '#18a058', '#d03050', '#f0a020', '#7a5af8', '#e0644a', '#0ea5b7', '#555f6d'];
@@ -456,7 +478,7 @@
 	function buildSwatches() {
 		var box = $('mdm-swatches');
 		box.innerHTML = PRESETS.map(function(c) {
-			return '<span class="mdm-swatch" data-c="' + c + '" style="background:' + c + '" title="' + c + '"></span>';
+			return '<button type="button" class="mdm-swatch" data-c="' + c + '" style="background:' + c + '" aria-label="选择强调色 ' + c + '" title="' + c + '"></button>';
 		}).join('');
 		box.addEventListener('click', function(e) {
 			var t = e.target;
@@ -478,7 +500,7 @@
 		});
 
 		if (name === 'sys') loadSys();
-		if (name === 'cfg') loadRssi();
+		if (name === 'cfg') { loadRssi(); loadDiag(); }
 		if (name === 'log') loadLog();
 
 		/* 离开日志页就停掉自动刷新，免得在后台一直拉 */
@@ -502,6 +524,7 @@
 
 	function loadStatus() {
 		api('status').then(function(r) {
+			if (r.ok === false) throw new Error(r.error || '状态接口出错');
 			if (r.version) $('mdm-ver').textContent = 'v' + r.version;
 			var dot = $('mdm-dot');
 			var iv = parseInt(r.interval, 10) || 1;
@@ -521,7 +544,9 @@
 				dot.className = 'mdm-dot off';
 				$('mdm-state').textContent = '监控未启用，在「设置」里勾上并保存';
 			}
-		}).catch(function() {});
+		}).catch(function(e) {
+			$('mdm-state').textContent = '读取监控状态失败：' + e.message;
+		});
 	}
 
 	/* ---- 配置 ---- */
@@ -560,17 +585,17 @@
 			if (!c.probe_cap) $('probe_cap').value = '32';
 			if (!c.event_port) $('event_port').value = '5199';
 			if (!c.event_grace) $('event_grace').value = '60';
-								$('ui_color').value = c.ui_color || DEFAULT_COLOR;
-			applyColor(c.ui_color || DEFAULT_COLOR);
+			applyColor(c.ui_color);
 			}).catch(function() {});
 	}
 
 	function saveConfig() {
 		var d = {};
 		FIELDS.forEach(function(f) { d[f] = $(f).value; });
+		d.ui_color = uiColor;
 		FLAGS.forEach(function(f) { d[f] = $(f).checked ? '1' : '0'; });
 		api('save', d).then(function(r) {
-			if (r.ok) { msg('已保存并应用'); setTimeout(loadStatus, 800); }
+			if (r.ok) { msg('已保存并应用'); setTimeout(function() { loadStatus(); loadDiag(); }, 800); }
 			else msg('保存失败：' + (r.error || '未知错误'), true);
 		}).catch(function(e) { msg('保存失败：' + e, true); });
 	}
@@ -684,7 +709,7 @@
 			var _thr = parseInt(st.rssi_thresh, 10);
 			var _thrTxt = (_thr < 0) ? (' · 信号 ≤ ' + _thr + 'dBm 判弱') : '';
 			kv('快速探活', st.probe_enable === '1' ? (_ps + ' 秒/拍 · 阈值 ' + _pf + ' · 约 ' + _eta + ' 分钟判死' + _thrTxt) : '关闭');
-			kv('小米侧心跳', (st.probe_hb != null && parseInt(st.probe_hb, 10) >= 0) ? (parseInt(st.probe_hb, 10) + ' 秒前') : '未部署');
+			kv('小米侧心跳', (st.probe_hb != null && parseInt(st.probe_hb, 10) >= 0) ? (parseInt(st.probe_hb, 10) + ' 秒前') : '未收到');
 			var _pm = st.probe_miss || [];
 			kv('本拍未通', _pm.length ? (_pm.length + ' 台：' + _pm.map(function(x) { return x.name || x.mac; }).join('、')) : '无');
 			kv('RSSI 实时值', (parseInt(st.rssi, 10) || 0) + ' 台');
@@ -783,6 +808,7 @@
 
 	function loadDiag() {
 		api('diag').then(function(r) {
+			if (!r.ok) throw new Error(r.error || '诊断接口出错');
 			var it = (r && r.items) || {};
 			var box = $('mdm-diag-box');
 			var parts = [];
@@ -791,7 +817,7 @@
 				if (v == null || v === '') continue;
 				if (k === 'probe_hb_age') {
 					var n = parseInt(v, 10);
-					v = (isNaN(n) || n < 0) ? '未部署' : (n + ' 秒前');
+					v = (isNaN(n) || n < 0) ? '未收到' : (n + ' 秒前');
 				}
 				parts.push('<div class="mdm-kv"><span class="mdm-kv-name">' + esc(DIAG_LABELS[k]) +
 					'</span><span class="mdm-kv-val">' + esc(String(v)) + '</span></div>');
@@ -799,23 +825,26 @@
 			if (box) box.innerHTML = parts.length ? parts.join('') :
 				'<div class="mdm-kv"><span class="mdm-kv-name">提示</span><span class="mdm-kv-val">没有诊断数据</span></div>';
 
-			/* 版本不一致 → 顶部红条：小米侧脚本还停在旧版本，判定会不一致 */
+			/* 没有近期心跳时，不能断言是版本太旧或脚本未部署。 */
 			var vs = it.ver_soft || '', vx = it.ver_xiaomi || '';
+			var age = parseInt(it.probe_hb_age, 10);
+			var fresh = age >= 0 && age <= Math.max(180, (parseInt(it.probe_sec, 10) || 20) * 3);
 			var bn = $('mdm-banner');
-			if (vs && vx && vs !== vx) {
-				bn.className = 'mdm-banner';
-				bn.textContent = '小米侧脚本是 ' + vx + '，软路由侧是 ' + vs +
-					'：请用 deploy_gui.py 重新部署小米侧（旧钩子会把全零 MAC 也报上来）。';
+			var warning = '';
+			if (it.probe_on === '1') {
+				if (!fresh)
+					warning = '未收到近期的小米探活心跳。若需要小米侧探活，请检查脚本是否部署，以及软路由接收地址、端口和事件密钥。';
+				else if (!vx)
+					warning = '已收到小米探活心跳，但没有版本号。请用桌面工具更新小米侧脚本。';
+				else if (vs && vs !== vx)
+					warning = '小米探活脚本是 ' + vx + '，软路由脚本是 ' + vs + '：请核对两侧部署版本。';
 			}
-			else if (vs && !vx) {
-				bn.className = 'mdm-banner';
-				bn.textContent = '小米侧脚本没有上报版本：可能还是旧版本或探活脚本没起来，建议重新部署小米侧。';
-			}
-			else {
-				bn.className = 'mdm-banner mdm-hide';
-				bn.textContent = '';
-			}
-		}).catch(function() {});
+			bn.className = 'mdm-banner' + (warning ? '' : ' mdm-hide');
+			bn.textContent = warning;
+		}).catch(function(e) {
+			$('mdm-diag-box').textContent = '读取诊断失败：' + e.message;
+			$('mdm-banner').className = 'mdm-banner mdm-hide';
+		});
 	}
 
 	$('mdm-diag-refresh').addEventListener('click', loadDiag);
@@ -887,8 +916,7 @@
 
 	$('ui_color').addEventListener('input', function() { applyColor(this.value); });
 	$('mdm-color-reset').addEventListener('click', function() {
-		$('ui_color').value = DEFAULT_COLOR;
-		applyColor(DEFAULT_COLOR);
+		applyColor('auto');
 	});
 
 	$('mdm-font-reset').addEventListener('click', function() {
@@ -946,6 +974,7 @@
 	loadStatus();
 	loadRssi();
 	loadDiag();
+	setInterval(function() { if (!document.hidden) loadDiag(); }, 30000);
 	loadDevices();
 })();
 </script>

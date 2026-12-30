@@ -16,7 +16,7 @@ P='__PORT__'
 K='__KEY__'
 IV='__IV__'      # 上报间隔秒数（兜底值；运行时从软路由 /cgi-bin/cfg 拉最新的 probe_sec）
 V='__VER__'
-MAXPING=16       # 每轮最多的 ping 数量（主力是软路由自己 ping，这里只是补充证据）
+MAXPING=8        # 每轮最多的 ping 数量，避免探活给低功耗小米固件造成突发负载
 HBF=/tmp/mdm-probe.hb
 BADF=/tmp/mdm_ping_bad
 
@@ -219,8 +219,15 @@ while true; do
 
 	diag_count
 
-	curl -s -m 5 -o /dev/null "http://$H:$P/cgi-bin/alive?k=$K&v=$V&m=$LIST&n=$N&r=$RS&c=$CPU&ld=$LOAD&mu=$MU&mt=$MT&tp=$TP&wd=$WD&wm=$WM&lf=$LF" \
-		</dev/null >/dev/null 2>&1
+	HTTP=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$H:$P/cgi-bin/alive?k=$K&v=$V&m=$LIST&n=$N&r=$RS&c=$CPU&ld=$LOAD&mu=$MU&mt=$MT&tp=$TP&wd=$WD&wm=$WM&lf=$LF" \
+		</dev/null 2>/dev/null)
+	RC=$?
+	printf '%s\trc=%s\thttp=%s\tn=%s\tv=%s\n' \
+		"$(date '+%F %T')" "$RC" "${HTTP:-000}" "$N" "$V" > /tmp/mdm-probe.last 2>/dev/null
+	if [ "$RC:$HTTP" != "0:204" ] && [ "${LAST_REPORT:-}" != "$RC:$HTTP" ]; then
+		printf '%s alive: curl=%s HTTP=%s\n' "$(date '+%F %T')" "$RC" "${HTTP:-000}" >&2
+	fi
+	LAST_REPORT="$RC:$HTTP"
 
 	sleep "$IV"
 done

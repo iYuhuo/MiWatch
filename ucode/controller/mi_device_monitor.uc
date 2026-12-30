@@ -369,6 +369,7 @@ let ACTS = {
 	act_save: function() {
 		let dbg = [];
 		let err = null;
+		let old_port = cursor().get(CONF, "main", "event_port") ?? "5199";
 
 		try {
 			for (let i = 0; i < length(OPTS); i++) {
@@ -442,6 +443,9 @@ let ACTS = {
 		}
 
 		try {
+			let new_port = cursor().get(CONF, "main", "event_port") ?? "5199";
+			if (new_port != old_port)
+				run("/usr/lib/mdm/setup-uhttpd.sh >/dev/null 2>&1");
 			run("/etc/init.d/mi-device-monitor restart >/dev/null 2>&1");
 		}
 		catch (e) {

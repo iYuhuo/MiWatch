@@ -73,6 +73,7 @@ setup() {
 	: > "$T/event_seen.tsv"
 }
 
+# 虚构设备数据：本地管理 MAC 和 RFC 5737 文档地址。
 # 设备行：state / alive / probe / pres / conn
 mkstate() { # mac ip name rssi [since]
 	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "${5:-$(( $(date +%s) - 3600 ))}" "$(date +%s)" "$2" "$3" "$4" >> "$T/devices.tsv"
@@ -101,8 +102,8 @@ hasnt() { ! printf '%s\n' "$OUT" | grep -qF -- "$1"; }
 
 # ── 1. 有线：在列表里就是在线 ─────────────────────────
 setup
-M="34:5a:60:b2:dc:8f"
-mkstate "$M" 192.168.31.78 "Amu" ""
+M="02:00:00:00:00:10"
+mkstate "$M" 192.0.2.10 "TestWired" ""
 mkalive "$M" ""
 mkconn "$M" lan
 runplan
@@ -111,8 +112,8 @@ hasnt "D${TAB}${M}${TAB}" && ok "有线在列表 → 不判死" || bad "有线�
 
 # ── 2. 有线：列表没它，1 拍即判（LAN_GONE）─────────────
 setup
-M="34:5a:60:b2:dc:8f"
-mkstate "$M" 192.168.31.78 "Amu" ""
+M="02:00:00:00:00:10"
+mkstate "$M" 192.0.2.10 "TestWired" ""
 mkconn "$M" lan
 mkprobe "$M" 0 0 0 0 ok "" 0
 runplan
@@ -122,8 +123,8 @@ hasnt "S${TAB}${M}${TAB}" && ok "有线判死后不再写回在线表" || bad "�
 # ── 3. 有线：lan_miss=2 时第一拍不判 ───────────────────
 setup
 printf 2 > "$T/cfg.lan_miss"
-M="34:5a:60:b2:dc:8f"
-mkstate "$M" 192.168.31.78 "Amu" ""
+M="02:00:00:00:00:10"
+mkstate "$M" 192.0.2.10 "TestWired" ""
 mkconn "$M" lan
 mkprobe "$M" 0 0 0 0 ok "" 0
 runplan
@@ -131,8 +132,8 @@ hasnt "D${TAB}${M}${TAB}LAN_GONE" && ok "lan_miss=2 时第一拍不判死" || ba
 
 # ── 4. 有线：ping 不通但在列表 → 仍在线、绝不走弱信号 ────
 setup
-M="34:5a:60:b2:dc:8f"
-mkstate "$M" 192.168.31.78 "Amu" ""
+M="02:00:00:00:00:10"
+mkstate "$M" 192.0.2.10 "TestWired" ""
 mkalive "$M" ""
 mkconn "$M" lan
 mkpres "$M" 0
@@ -142,26 +143,26 @@ hasnt "D${TAB}${M}${TAB}" && ok "有线不参与信号/ping 判死" || bad "有�
 
 # ── 5. 无线：信号低于阈值 + 连续 ping 不通 → WEAK ───────
 setup
-M="10:f6:0a:27:88:8c"
-mkstate "$M" 192.168.31.206 "DESKTOP" -94
+M="02:00:00:00:00:20"
+mkstate "$M" 192.0.2.20 "TestDesktop" -94
 mkalive "$M" -94
 mkconn "$M" wlan 1
 mkprobe "$M" 1 1 0 0 weak -94 1
 mkpres "$M" 0
-mkraw 10:F6:0A:27:88:8C 192.168.31.206 DESKTOP -94
+mkraw 02:00:00:00:00:20 192.0.2.20 TestDesktop -94
 mkfresh "$M"
 runplan
 has "D${TAB}${M}${TAB}WEAK" && ok "无线 −94dBm 连续 2 次 ping 不通 → WEAK" || bad "无线弱信号判死" "$OUT"
 
 # ── 6. 无线：只失败 1 次（probe_fail=2）→ 还不判 ────────
 setup
-M="10:f6:0a:27:88:8c"
-mkstate "$M" 192.168.31.206 "DESKTOP" -94
+M="02:00:00:00:00:20"
+mkstate "$M" 192.0.2.20 "TestDesktop" -94
 mkalive "$M" -94
 mkconn "$M" wlan 1
 mkprobe "$M" 0 1 0 0 ok -94 1
 mkpres "$M" 0
-mkraw 10:F6:0A:27:88:8C 192.168.31.206 DESKTOP -94
+mkraw 02:00:00:00:00:20 192.0.2.20 TestDesktop -94
 mkfresh "$M"
 runplan
 hasnt "D${TAB}${M}${TAB}" && ok "只失败 1 次时不判死（等连续失败）" || bad "只失败 1 次时不判死" "$OUT"
@@ -169,43 +170,43 @@ has "S${TAB}${M}${TAB}" && ok "计数中仍保持在线" || bad "计数中仍保
 
 # ── 7. 无线：信号正常（−70）但 ping 不通 → 休眠，不判 ────
 setup
-M="98:ac:ef:9e:0d:e9"
-mkstate "$M" 192.168.31.254 "realme" -70
+M="02:00:00:00:00:30"
+mkstate "$M" 192.0.2.30 "TestPhone" -70
 mkalive "$M" -70
 mkconn "$M" wlan 1
 mkprobe "$M" 0 1 0 0 ok -70 1
 mkpres "$M" 0
-mkraw 98:AC:EF:9E:0D:E9 192.168.31.254 realme -70
+mkraw 02:00:00:00:00:30 192.0.2.30 TestPhone -70
 mkfresh "$M"
 runplan
 hasnt "D${TAB}${M}${TAB}" && ok "无线信号在、ping 不通 → 不判死（休眠）" || bad "休眠不判死" "$OUT"
 
 # ── 8. 无线：实时通道明确没有它 + 连续 ping 不通 → SILENT ─
 setup
-M="98:ac:ef:9e:0d:e9"
-mkstate "$M" 192.168.31.254 "realme" -70
+M="02:00:00:00:00:30"
+mkstate "$M" 192.0.2.30 "TestPhone" -70
 mkalive "$M" -70
 mkconn "$M" wlan 1
 mkprobe "$M" 1 1 0 0 weak -70 1
 mkpres "$M" 0
-mkraw 98:AC:EF:9E:0D:E9 192.168.31.254 realme -70
-mkfresh "e4:1b:43:df:27:08"     # 实时通道活着，但没有这台
+mkraw 02:00:00:00:00:30 192.0.2.30 TestPhone -70
+mkfresh "02:00:00:00:00:40"     # 实时通道活着，但没有这台
 printf '%s\n' "$M" >> "$T/fresh_ever.tsv"
 runplan
 has "D${TAB}${M}${TAB}SILENT" && ok "实时信号消失 + 连续失败 → SILENT" || bad "实时信号消失判死" "$OUT"
 
 # ── 9. 无线：没有 ping 结果（无 IP/被跳轮）→ 绝不判死 ────
 setup
-M="10:f6:0a:27:88:8c"
-mkstate "$M" 192.168.31.206 "DESKTOP" -94
+M="02:00:00:00:00:20"
+mkstate "$M" 192.0.2.20 "TestDesktop" -94
 mkconn "$M" wlan 1
 runplan
 hasnt "D${TAB}${M}${TAB}" && ok "没 ping 过的设备不判死" || bad "没 ping 过不判死" "$OUT"
 
 # ── 10. 无线：未 ping 且已经不在列表 → 也不判（等 ping）──
 setup
-M="10:f6:0a:27:88:8c"
-mkstate "$M" 192.168.31.206 "DESKTOP" -94
+M="02:00:00:00:00:20"
+mkstate "$M" 192.0.2.20 "TestDesktop" -94
 mkconn "$M" wlan 1
 mkprobe "$M" 0 0 0 0 ok -94 1
 runplan
@@ -215,43 +216,43 @@ hasnt "D${TAB}${M}${TAB}" && ok "无线缺席但本拍没 ping → 不判死" ||
 setup
 M="aa:bb:cc:dd:ee:ff"
 mkconn "$M" wlan 1
-runadmit "$M" list 192.168.31.50 "新设备" -60
+runadmit "$M" list 192.0.2.50 "新设备" -60
 has "rc=0" && ok "首次出现的设备 → 入表并推送" || bad "首次出现 → rc=0" "$OUT"
 
 # ── 12. 入场：死过、回来但信号仍低于阈值 → 拒绝 ─────────
 setup
 NOW=$(date +%s)
-M="10:f6:0a:27:88:8c"
+M="02:00:00:00:00:20"
 mkconn "$M" wlan 1
 mkhist "$M" $((NOW - 86400)) $((NOW - 7200)) $((NOW - 600)) 2 "$NOW" 0
-runadmit "$M" rssi 192.168.31.206 "DESKTOP" -94
+runadmit "$M" rssi 192.0.2.20 "TestDesktop" -94
 has "rc=2" && ok "死过的无线设备、信号仍低 → 拒绝入表（不刷上线）" || bad "弱信号复活被拒" "$OUT"
 
 # ── 13. 入场：死过、但这次 ping 通了 → 入表但静默 ───────
 setup
 NOW=$(date +%s)
-M="10:f6:0a:27:88:8c"
+M="02:00:00:00:00:20"
 mkconn "$M" wlan 1
 mkhist "$M" $((NOW - 86400)) $((NOW - 7200)) $((NOW - 600)) 2 "$NOW" 0
-runadmit "$M" ping 192.168.31.206 "DESKTOP" -80
+runadmit "$M" ping 192.0.2.20 "TestDesktop" -80
 has "rc=1" && ok "死过的设备 ping 通 → 入表但不推送（抖动窗口）" || bad "ping 通入表静默" "$OUT"
 
 # ── 14. 入场：死过但信号已回到阈值以上 → 入表，窗口外正常推
 setup
 NOW=$(date +%s)
-M="98:ac:ef:9e:0d:e9"
+M="02:00:00:00:00:30"
 mkconn "$M" wlan 1
 mkhist "$M" $((NOW - 86400)) $((NOW - 7200)) $((NOW - 7200)) 1 "$NOW" 0
-runadmit "$M" rssi 192.168.31.254 "realme" -60
+runadmit "$M" rssi 192.0.2.30 "TestPhone" -60
 has "rc=0" && ok "信号恢复到阈值以上 → 入表并推送" || bad "信号恢复推送" "$OUT"
 
 # ── 15. 入场：有线死过又回来 → 直接入表（列表及时）──────
 setup
 NOW=$(date +%s)
-M="34:5a:60:b2:dc:8f"
+M="02:00:00:00:00:10"
 mkconn "$M" lan 0
 mkhist "$M" $((NOW - 86400)) $((NOW - 7200)) $((NOW - 300)) 2 "$NOW" 0
-runadmit "$M" list 192.168.31.78 "Amu" ""
+runadmit "$M" list 192.0.2.10 "TestWired" ""
 has "rc=0" && ok "有线回来 → 入表并推送" || bad "有线回来入表" "$OUT"
 
 # ── 16. 推送闸门：窗口内第二次推同一方向 → 抑制 ─────────
@@ -273,9 +274,9 @@ for pair in \
 	"00:00:00:00:00:00 bad" \
 	"ff:ff:ff:ff:ff:ff bad" \
 	"01:00:5e:00:00:01 bad" \
-	"9a:ac:ef:9e:0d:6f ok" \
+	"02:00:00:00:00:60 ok" \
 	"02:00:00:00:00:01 ok" \
-	"10:f6:0a:27:88:8c ok"
+	"02:00:00:00:00:20 ok"
 do
 	set -- $pair
 	runmac "$1"
@@ -285,10 +286,10 @@ done
 # ── 19. 入场：升级前判死（没有 history，只有墓碑）→ 不当新设备、不刷上线 ─
 setup
 NOW=$(date +%s)
-M="10:f6:0a:27:88:8c"
+M="02:00:00:00:00:20"
 mkconn "$M" wlan 1
-printf '%s\t%s\tWEAK\t192.168.31.206\tDESKTOP\t0\n' "$M" "$((NOW - 600))" >> "$T/off_recent.tsv"
-runadmit "$M" rssi 192.168.31.206 "DESKTOP" -94
+printf '%s\t%s\tWEAK\t192.0.2.20\tTestDesktop\t0\n' "$M" "$((NOW - 600))" >> "$T/off_recent.tsv"
+runadmit "$M" rssi 192.0.2.20 "TestDesktop" -94
 has "rc=2" && ok "只有墓碑没有 history → 弱信号仍拒绝入表" || bad "墓碑补 history 后拒绝" "$OUT"
 printf '%s\n' "$(cat "$T/history.tsv")" | grep -q "^$M	" && ok "墓碑补写了 history（防再次当新设备）" || bad "墓碑补 history" "$(cat "$T/history.tsv")"
 
